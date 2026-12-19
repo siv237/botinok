@@ -88,12 +88,14 @@ def normalize_proxy(value) -> Optional[str]:
     user = ""
     password = ""
     rest = s
+    explicit_scheme = False
 
     if "://" in s:
         scheme, rest = s.split("://", 1)
         scheme = scheme.strip().lower()
         if scheme not in _ALLOWED_SCHEMES:
             raise ValueError(f"неподдерживаемая схема прокси: {scheme}")
+        explicit_scheme = True
     else:
         tokens = s.split()
         if len(tokens) >= 2 and tokens[0].strip().lower() in _ALLOWED_SCHEMES:
@@ -101,6 +103,14 @@ def normalize_proxy(value) -> Optional[str]:
             tokens = tokens[1:]
             s = " ".join(tokens)
         rest = s
+
+    # SOCKS без явной схемы — с ДНС на стороне прокси (socks5h/socks4a):
+    # иначе домены резолвятся локально и светят цензору запросы (утечка ДНС).
+    # Явно написанное `socks5://` остаётся как есть.
+    if not explicit_scheme and scheme == "socks5":
+        scheme = "socks5h"
+    elif not explicit_scheme and scheme == "socks4":
+        scheme = "socks4a"
 
     # user:pass@host:port
     if "@" in rest:
@@ -115,6 +125,16 @@ def normalize_proxy(value) -> Optional[str]:
         tokens = rest.split()
         host = tokens[0]
         port = tokens[1] if len(tokens) > 1 else ""
+        # «host:port user pass»: второй токен — не порт, а юзер → порт в хосте
+        if port and not port.isdigit() and ":" in host:
+            h2, p2 = host.rsplit(":", 1)
+            if p2.isdigit():
+                host, port = h2, p2
+                if not user:
+                    user = tokens[1]
+                if len(tokens) > 2 and not password:
+                    password = tokens[2]
+                tokens = [host, port]
         if len(tokens) > 2 and not user:
             user = tokens[2]
         if len(tokens) > 3 and not password:

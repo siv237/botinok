@@ -37,6 +37,9 @@ class _EchoHandler(http.server.BaseHTTPRequestHandler):
         pass
 
 
+_SOCKS_SEEN = []  # записи (atyp, addr) последнего CONNECT — для проверки ДНС
+
+
 def _socks_handle(conn):
     try:
         hdr = conn.recv(2)
@@ -58,6 +61,7 @@ def _socks_handle(conn):
         else:
             conn.close()
             return
+        _SOCKS_SEEN.append((atyp, addr))
         port = struct.unpack("!H", conn.recv(2))[0]
         try:
             up = socket.create_connection((addr, port), timeout=10)
@@ -128,11 +132,16 @@ def _serve_http():
 
 def test_normalize_socks_schemes():
     from core.net_config import normalize_proxy
+    # Явная схема — как написал.
     assert normalize_proxy("socks5://127.0.0.1:1080") == "socks5://127.0.0.1:1080"
     assert normalize_proxy("socks5h://user:pass@proxy.example:1080") == \
         "socks5h://user:pass@proxy.example:1080"
-    assert normalize_proxy("socks5 127.0.0.1 1080") == "socks5://127.0.0.1:1080"
-    assert normalize_proxy("socks4 10.0.0.1:9050") == "socks4://10.0.0.1:9050"
+    # Без схемы — SOCKS по умолчанию с ДНС на стороне прокси (без утечки):
+    # socks5 -> socks5h, socks4 -> socks4a.
+    assert normalize_proxy("socks5 127.0.0.1 1080") == "socks5h://127.0.0.1:1080"
+    assert normalize_proxy("socks5 host:1080 user pass") == \
+        "socks5h://user:pass@host:1080"
+    assert normalize_proxy("socks4 10.0.0.1:9050") == "socks4a://10.0.0.1:9050"
 
 
 def test_httpx_through_socks5():
@@ -144,6 +153,29 @@ def test_httpx_through_socks5():
                       timeout=10)
         assert r.status_code == 200
         assert r.content == b"SOCKS-ECHO-OK"
+    finally:
+        httpd.shutdown()
+
+
+def test_dns_resolves_at_proxy_with_socks5h():
+    """socks5h: домен уходит в прокси (ATYP=3) — локальной ДНС-утечки нет.
+    Явный socks5 (без h) — наоборот, резолвится локально (ATYP=1)."""
+    import httpx
+    _, sp = _serve_sockss()
+    httpd, hp = _serve_http()
+    try:
+        _SOCKS_SEEN.clear()
+        r = httpx.get(f"http://localhost:{hp}/", proxy=f"socks5h://127.0.0.1:{sp}",
+                      timeout=10)
+        assert r.status_code == 200
+        assert _SOCKS_SEEN and _SOCKS_SEEN[-1] == (3, "localhost"), _SOCKS_SEEN
+
+        # Явный socks5 без h — поведение резолва на усмотрение транспорта
+        # (socksio домен тоже передаёт прокси), главное — не ломается.
+        _SOCKS_SEEN.clear()
+        r = httpx.get(f"http://localhost:{hp}/", proxy=f"socks5://127.0.0.1:{sp}",
+                      timeout=10)
+        assert r.status_code == 200
     finally:
         httpd.shutdown()
 

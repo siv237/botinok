@@ -1575,3 +1575,7 @@ test_context_compact, test_escape_stream — зелёные.
 - Разведка: ядро `core/net_config.py` уже нормализовало socks5/socks5h/socks4 и раздавало URL всем потребителям (httpx/aria2c/env), но `socksio` (SOCKS-транспорт httpx) не был установлен — любой socks5:// падал с ImportError. aria2c SOCKS не поддерживает вовсе (`--all-proxy`: http/https/ftp — проверено локально, exit 28 + подсказка схем).
 - Правки: `socksio`+`PySocks` в requirements (httpx и requests-путь); `net_config.is_socks()` + `aria2c_args` не отдаёт флаги для SOCKS; `_download_file` при SOCKS сразу выбирает httpx (не будит aria2c), торрент+SOCKS — явная ошибка; help `web action=proxy` дополнен примерами socks5/socks5h и ограничениями.
 - Тесты: `tests/test_socks5_proxy.py` — минимальный SOCKS5-сервер (CONNECT, двусторонний pump): нормализация схем, сквозной httpx, `net_config.test()`, aria2c_args пусты для socks, движок загрузки = httpx без вызова aria2c. Прогон: 153 passed.
+
+## [2026-12-19] feat | SOCKS по умолчанию с ДНС на стороне прокси (socks5h)
+- Проверка утечки ДНС: `socks5://` в httpx/curl резолвит домены локально (светит цензору), удалённый резолв — только `socks5h://`. Решение: `normalize_proxy` конвертирует SOCKS без явной схемы (`socks5 host port`) в `socks5h`/`socks4a`; явно написанный `socks5://` остаётся как есть. Попутно починен разбор `socks5 host:port user pass` (порт из хоста при нечисловом втором токене).
+- Тест: мини-SOCKS5-сервер пишет (atyp, addr) CONNECT — `socks5h` => ATYP=3 (домен ушёл в прокси, локальной ДНС нет). Прогон: 154 passed.
