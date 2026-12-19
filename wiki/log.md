@@ -1531,3 +1531,21 @@ test_context_compact, test_escape_stream — зелёные.
 - Фикс: индекс только при реальном вытеснении; append-only реестр `forgotten_index.json` в сессии; роль user. Приёмка на реальном движке: reused = прошлый wire − 4 токена (99.9%), все переходы full_prefix.
 - Инструментарий: `BOTINOK_PROMPT_BLOCKS` (хеши блоков wire в `core/openai_compat.py`), `scripts/strata_session_match.py` (эндпоинт/ключ из STRATA_ENGINE/STRATA_TOKEN), репро-паттерн headless-TUI. Реальный лог движка — в контейнере движка (`pct exec`), не по SSH на IP контейнера.
 - Изменения: `core/textual_integration.py`, `core/openai_compat.py`, `tests/test_prompt_append_only.py` (новый регресс), `scripts/strata_session_match.py` (новый), протокол `concepts/prompt_cache_fall_plan.md` (дневной раздел), CHANGELOG.
+
+## [2026-12-19] ingest | Интернет-разведка: доки движка подтверждают механику кэша и легитимность диспетчера
+- Доки движка (DETAILS/HOW_IT_WORKS/MESSAGE_BOUNDARY_CACHE, v0.2.34/engine 0.1.84): chat-шаблон пишет схемы tools в начало промпта — любое изменение tools-поля ломает token-префикс (подтверждение probe C).
+- Кэш = строгий token-префикс чекпоинтов (каждый assistant-ход + каждые 16K; корень системника держится вечно). Grammar-constrained decoding нет: tool calls — текстовый парсинг с починкой аргументов; имя в стриме приезжает первым.
+- Родной щадящий механизм динамических tools (`defer_loading`+`tool_reference`) есть только на /v1/messages; на /v1/chat/completions (наш путь) аналог — клиентский: статичное tools-поле + схема в историю (наш диспетчер = тот же принцип).
+- Тюнинг парковки для «следующего хода»: conversation-cache-mib/-slots, prompt-cache-spread, prompt-cache-tail, STRATA_CACHE_MESSAGE_BOUNDARY, strata_prefix.
+- Обновлена страница concepts/prompt_cache_fall_plan.md (раздел «Интернет-разведка»).
+
+## [2026-12-19] ingest | Режим ToolDispatch=dispatcher: статичное tools-поле + call_tool
+- Микрозонд на движке: модель генерирует валидный call_tool(name, arguments_json) со схемой в tools; reused между раундами 96%+.
+- Реализовано: `core/tool_dispatch.py` (флаг [Ollama] ToolDispatch, CALL_TOOL_SCHEMA, мягкий парсер аргументов, unwrap, build_tools_payload, DISPATCHER_NOTE); TUI и CLI собирают статичное tools-поле, разворачивают call_tool перед исполнением (memo/dedup/dangerous работают по настоящему имени); tools(enable) в режиме диспетчера возвращает полную схему в историю; catalog_text/tool_reminder адаптированы.
+- Приёмка на реальном движке (BOTINOK_PROMPT_DUMP): tools-hash идентичен во всех раундах включая enable; reused = прошлый wire − 4 токена (enable-раунд 81% — только из-за объёма новой схемы, не bust). Тесты: +11 (tests/test_tool_dispatch.py), полный прогон 127 passed / 1 failed (pre-existing flake test_shell_ui_integration, воспроизведён на коммите до фиксов).
+
+## [2026-12-19] ingest | Арбитр контекста: гистерезис тримма + адаптивная модель скорости (ноль хардкода)
+- Сверка с внешним обсуждением «консорта»: физика верна, цифры (0.5 с дельта / 20–40 с bust) — для десктопных карт; наш движок мёрзлый (~300 ток/с холодный префилл, замерено) → цена среза ×10, гистерезис обязательнее.
+- Найдено: ботинок уже измеряет токены (EMA-k калибратор, cached_pct в performance.log), но время префилла не писалось (eval_duration=0 в openai_compat). Закрыто: TTFT-замер (t_start→первый токен) → prompt_ms; ollama-ветка читает prompt_eval_duration; из (prompt−cached)/prompt_ms ведётся EMA fresh-tok/s по модели (get_model_prefill_rate, восстановление из performance.log).
+- Арбитр (_prepare_messages_for_ollama + _arb_select_keep): при переполнении режет до ContextLowWater·бюджета (0.65, конфиг), решение пишет в performance.log (context_trim_decision: kept_tokens, rate_tok_s, est_refill_s — из замеров). Золото (sign_step goal/done) уже переезжает в хвост через append-only forgotten-индекс.
+- Тесты: +7 (tests/test_context_arbitrator.py), полный прогон 134 passed / 1 pre-existing flake. Приёмка headless-TUI (mock SSE, 0.4 с «префилл»): prompt_ms≈400, fresh_tok_s≈7400 (3000/0.4 — точно), context_trim_decision с измеренным rate.

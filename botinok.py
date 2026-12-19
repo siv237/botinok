@@ -52,6 +52,7 @@ from core.textual_prompts import textual_confirm
 from core.session_manager import SessionManager
 from core.tool_manager import ToolManager, requires_dangerous
 from core.openai_compat import is_openai_backend, chat_stream_request, apply_native_think
+from core import tool_dispatch
 from core.api_key_gate import (is_auth_error, key_entry_url, save_api_key,
                                prompt_key_console)
 from core.textual_history_viewer import view_history
@@ -907,8 +908,14 @@ def ask_ollama_stealth(model, messages, session_path, step_num, num_ctx=8192, re
                         read_only_tools[name] = desc
         tools = read_only_tools
 
-    tools_list = list(tools.values()) if isinstance(tools, dict) else (tools or [])
-    
+    _dispatch_mode = tool_dispatch.dispatcher_enabled()
+    if _dispatch_mode:
+        # Диспетчер: статичное tools-поле (база + call_tool) — включение
+        # инструментов не меняет голову промпта (prompt-cache).
+        tools_list = tool_dispatch.build_tools_payload(tm, session_path)
+    else:
+        tools_list = list(tools.values()) if isinstance(tools, dict) else (tools or [])
+
     payload = {
         "model": model,
         "messages": messages,
@@ -1079,12 +1086,23 @@ def ask_ollama_stealth(model, messages, session_path, step_num, num_ctx=8192, re
                 func_name = tool_call["function"]["name"]
                 func_args = tool_call["function"]["arguments"]
 
+                # Диспетчер: call_tool(name, arguments_json) → настоящий вызов.
+                _dispatch_err = None
+                if _dispatch_mode and func_name == tool_dispatch.DISPATCH_TOOL:
+                    _real_name, _real_args = tool_dispatch.unwrap_call_tool(func_args)
+                    if _real_name is None:
+                        _dispatch_err = _real_args
+                    else:
+                        func_name, func_args = _real_name, _real_args
+
                 if progress:
                     line = _fmt_tool_event(func_name, func_args)
                     if line:
                         progress(line)
 
                 result = None
+                if _dispatch_err is not None:
+                    result = _dispatch_err
                 if not tm.dangerous_mode and requires_dangerous(func_name, func_args, session_path):
                     if confirm_dangerous:
                         approved, reason = confirm_dangerous(func_name, func_args)
@@ -1546,6 +1564,9 @@ def main():
 
         if broken_tools_msg:
             messages.append({"role": "system", "content": broken_tools_msg})
+
+        if tool_dispatch.dispatcher_enabled():
+            messages.append({"role": "system", "content": tool_dispatch.DISPATCHER_NOTE})
 
         if resume_session_msg:
             messages.append({"role": "system", "content": resume_session_msg})

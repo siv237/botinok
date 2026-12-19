@@ -36,6 +36,7 @@ from core.path_utils import resolve_session_path
 from core.openai_compat import (is_openai_backend, chat_stream_request, chat_once,
                                 apply_native_think, load_cache_entry)
 from core.api_key_gate import is_auth_error, key_entry_url, save_api_key
+from core import tool_dispatch
 from core.textual_app import BotinokTextualApp, ApiKeyScreen
 from core import server_history
 from core.slash_commands import help_rows
@@ -111,6 +112,12 @@ def _tool_stream_has_payload(text: str) -> bool:
 # per-model. HARD_CTX_PCT и бюджет тримма начинают означать реальные токены.
 _TOKEN_K_EMA_ALPHA = 0.3
 _token_k_state = {"by_model": {}, "current": 1.0}
+
+# Адаптивная оценка скорости префилла (для арбитра контекста): EMA свежих
+# токенов/сек по модели, из (prompt−cached)/prompt_ms каждого раунда.
+# Никаких захардкоженных констант скорости — только собственные замеры.
+_SPEED_EMA_ALPHA = 0.3
+_speed_state = {"by_model": {}, "current": None}
 
 # Текущий деплой для калибратора токенов (ставится на каждом ходе). Плотность
 # token_calibrator — основной оценщик, когда по деплою накоплены замеры;
@@ -398,8 +405,38 @@ def _estimate_messages_tokens_raw(msgs: list) -> int:
     return total
 
 
+def get_model_prefill_rate(model=None):
+    """Оценка скорости чтения свежих токенов промпта (ток/с) по замерам.
+
+    EMA из (prompt−cached)/prompt_ms каждого раунда; None, если замеров нет —
+    вызывающий (арбитр) тогда обязан сам подстраховаться."""
+    if model and model in _speed_state["by_model"]:
+        return _speed_state["by_model"][model]
+    return _speed_state["current"]
+
+
+def _update_prefill_speed(model, prompt_eval_count, cached_count, prompt_ms):
+    """EMA fresh-tok/s; возвращает наблюдение или None (защита от мусора)."""
+    try:
+        if not model or not prompt_ms or not prompt_eval_count:
+            return None
+        fresh = int(prompt_eval_count) - int(cached_count or 0)
+        if fresh < 32:  # слишком мало для надёжной оценки (оверхед/чекпоинт-маунт)
+            return None
+        obs = fresh / (float(prompt_ms) / 1000.0)
+        if not (5.0 <= obs <= 50000.0):
+            return None
+        prev = _speed_state["by_model"].get(model)
+        k = obs if prev is None else (1.0 - _SPEED_EMA_ALPHA) * prev + _SPEED_EMA_ALPHA * obs
+        _speed_state["by_model"][model] = k
+        _speed_state["current"] = k
+        return obs
+    except Exception:
+        return None
+
+
 def calibrate_token_estimator(model, prompt_eval_count, prepared_messages, persist_path=None,
-                              cached_count=None):
+                              cached_count=None, prompt_ms=None):
     """EMA-поправка оценщика: k ← (1−α)·k + α·(prompt_eval_count / raw_estimate).
 
     Возвращает новый k или None, если замер неприменим (нет метрик/оценка нулевая,
@@ -408,6 +445,9 @@ def calibrate_token_estimator(model, prompt_eval_count, prepared_messages, persi
     `cached_count` — сколько токенов промпта сервер взял из prompt-cache. Пишется
     в performance.log рядом с prompt_eval_count: без него видно только полный
     размер промпта, и обнулённый кеш выглядит как «нормальная» работа.
+
+    `prompt_ms` — время до первого токена (≈ очередь+префилл): из него считается
+    скорость свежих токенов для адаптивной модели скорости (арбитра контекста).
     """
     try:
         raw_est = _estimate_messages_tokens_raw(prepared_messages or [])
@@ -420,6 +460,7 @@ def calibrate_token_estimator(model, prompt_eval_count, prepared_messages, persi
         k = (1.0 - _TOKEN_K_EMA_ALPHA) * prev + _TOKEN_K_EMA_ALPHA * k_obs
         _token_k_state["by_model"][model] = k
         _token_k_state["current"] = k
+        speed_obs = _update_prefill_speed(model, prompt_eval_count, cached_count, prompt_ms)
         if persist_path:
             try:
                 entry = {
@@ -436,6 +477,10 @@ def calibrate_token_estimator(model, prompt_eval_count, prepared_messages, persi
                     entry["cached_pct"] = (
                         int(cached / int(prompt_eval_count) * 100) if prompt_eval_count else 0
                     )
+                if prompt_ms:
+                    entry["prompt_ms"] = int(prompt_ms)
+                if speed_obs:
+                    entry["fresh_tok_s"] = round(speed_obs, 1)
                 with open(persist_path, "a", encoding="utf-8") as f:
                     f.write(json.dumps(entry, ensure_ascii=False) + "\n")
             except OSError:
@@ -462,6 +507,15 @@ def restore_token_calibration(persist_path, model):
                     last = ev
         if last:
             k = float(last.get("k") or 1.0)
+            ftok = last.get("fresh_tok_s")
+            if ftok:
+                try:
+                    ftok = float(ftok)
+                    if 5.0 <= ftok <= 50000.0:
+                        _speed_state["by_model"][model] = ftok
+                        _speed_state["current"] = ftok
+                except (TypeError, ValueError):
+                    pass
             if 0.2 <= k <= 5.0:
                 _token_k_state["by_model"][model] = k
                 _token_k_state["current"] = k
@@ -604,19 +658,10 @@ def _build_forgotten_block(session_path, first_kept_ts):
     return "\n".join(parts)
 
 
-def _prepare_messages_for_ollama(sm, session_path, messages, num_ctx, reserve_tokens=1200):
-    if num_ctx <= 0:
-        return messages
-    # Бюджет тримма обязан лежать НИЖЕ хард-триггера (HARD_CTX_PCT·num_ctx),
-    # иначе big-bang-ресет всегда успевает первым и сегментный тримм — мёртвый
-    # код (регресс 2026-10-10: 13 ресетов каскадом, 0 trim-артефактов).
-    budget = max(256, min(num_ctx, int(num_ctx * HARD_CTX_PCT)) - max(0, reserve_tokens))
-    system_msgs = [m for m in messages if m.get("role") == "system"]
-    other_msgs = [m for m in messages if m.get("role") != "system"]
-    used = sum(_estimate_message_tokens(m) for m in system_msgs)
+def _arb_select_keep(other_msgs, segs, sys_used, budget):
+    """Целые сегменты от свежих к старым в пределах бюджета + гарантия user."""
     keep = [False] * len(other_msgs)
-    segs = _segment_indices(other_msgs)
-    # держим целые сегменты от самых свежих к старым
+    used = sys_used
     i = len(segs) - 1
     while i >= 0:
         seg_cost = sum(_estimate_message_tokens(other_msgs[x]) for x in segs[i])
@@ -643,11 +688,59 @@ def _prepare_messages_for_ollama(sm, session_path, messages, num_ctx, reserve_to
             keep[i] and other_msgs[i].get("role") == "user"
             and str(other_msgs[i].get("content") or "").strip()
             for i in range(len(other_msgs))):
-        for i in range(len(other_msgs) - 1, -1, -1):
+        for i in range(len(other_msgs) - 1, -1):
             m = other_msgs[i]
             if m.get("role") == "user" and str(m.get("content") or "").strip():
                 keep[i] = True
                 break
+    return keep
+
+
+def _prepare_messages_for_ollama(sm, session_path, messages, num_ctx, reserve_tokens=1200):
+    if num_ctx <= 0:
+        return messages
+    # Бюджет тримма обязан лежать НИЖЕ хард-триггера (HARD_CTX_PCT·num_ctx),
+    # иначе big-bang-ресет всегда успевает первым и сегментный тримм — мёртвый
+    # код (регресс 2026-10-10: 13 ресетов каскадом, 0 trim-артефактов).
+    budget = max(256, min(num_ctx, int(num_ctx * HARD_CTX_PCT)) - max(0, reserve_tokens))
+    system_msgs = [m for m in messages if m.get("role") == "system"]
+    other_msgs = [m for m in messages if m.get("role") != "system"]
+    sys_used = sum(_estimate_message_tokens(m) for m in system_msgs)
+    segs = _segment_indices(other_msgs)
+    keep = _arb_select_keep(other_msgs, segs, sys_used, budget)
+    dropped_now = [m for idx, m in enumerate(other_msgs) if not keep[idx]]
+    # Арбитр контекста (гистерезис): раз резать пришлось — режем крупно.
+    # Движок с префикс-кэшем при вырезке из начала перефиллит ВСЁ оставшееся,
+    # поэтому мелкие частые порезы дороже одного большого. Целевой остаток —
+    # доля бюджета (ContextLowWater, по умолчанию 0.65); цена перефилла
+    # считается по измеренной скорости модели, не по константам.
+    low_water = 0.65
+    try:
+        low_water = float(sm.config.get('Ollama', 'ContextLowWater', fallback='0.65'))
+    except Exception:
+        pass
+    low_water = min(0.95, max(0.3, low_water))
+    if dropped_now:
+        # keep2 ⊆ keep (тот же детерминированный отбор, меньший бюджет)
+        keep = _arb_select_keep(other_msgs, segs, sys_used,
+                                max(256, int(budget * low_water)))
+        try:
+            rate = get_model_prefill_rate()
+            kept_tok = sys_used + sum(_estimate_message_tokens(other_msgs[i])
+                                      for i in range(len(other_msgs)) if keep[i])
+            entry = {
+                "type": "context_trim_decision",
+                "time": time.strftime("%Y-%m-%dT%H:%M:%S"),
+                "budget": int(budget), "low_water": low_water,
+                "kept_tokens": int(kept_tok),
+                "rate_tok_s": round(rate, 1) if rate else None,
+                "est_refill_s": round(kept_tok / rate, 1) if rate else None,
+            }
+            with open(os.path.join(session_path, "performance.log"), "a",
+                      encoding="utf-8") as f:
+                f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+        except Exception:
+            pass
     kept = [m for idx, m in enumerate(other_msgs) if keep[idx]]
     dropped = [m for idx, m in enumerate(other_msgs) if not keep[idx]]
     # Порядок сообщений сохраняется: system-реплики остаются на своих местах.
@@ -1675,6 +1768,8 @@ def ask_ollama_textual(
         if tool_reminder_msg:
             if resume_session:
                 tool_reminder_msg = SessionManager.strip_skills_mandate(tool_reminder_msg)
+            if tool_dispatch.dispatcher_enabled():
+                tool_reminder_msg = tool_reminder_msg + "\n\n" + tool_dispatch.DISPATCHER_NOTE
             _append_system_once(messages, tool_reminder_msg)
 
     # база для уведомлений ленты о сжатии контекста (событие = дельта);
@@ -1871,19 +1966,24 @@ def ask_ollama_textual(
                           compress_resets=_cs["resets"],
                           compress_manual=_cs.get("manual", 0))
 
-            tools = tm.get_tool_definitions()
-            try:
-                from tools.tools_catalog import enabled_tools
-                _allowed = enabled_tools(session_path)
-            except Exception:
-                _allowed = None
-            if _allowed is not None:
-                tools_list = [
-                    t for t in (tools.values() if isinstance(tools, dict) else (tools or []))
-                    if ((t or {}).get("function") or {}).get("name") in _allowed
-                ]
+            if tool_dispatch.dispatcher_enabled():
+                # Диспетчер: tools-поле статично навсегда — включение
+                # инструментов не трогает голову промпта (prompt-cache).
+                tools_list = tool_dispatch.build_tools_payload(tm, session_path)
             else:
-                tools_list = list(tools.values()) if isinstance(tools, dict) else (tools or [])
+                tools = tm.get_tool_definitions()
+                try:
+                    from tools.tools_catalog import enabled_tools
+                    _allowed = enabled_tools(session_path)
+                except Exception:
+                    _allowed = None
+                if _allowed is not None:
+                    tools_list = [
+                        t for t in (tools.values() if isinstance(tools, dict) else (tools or []))
+                        if ((t or {}).get("function") or {}).get("name") in _allowed
+                    ]
+                else:
+                    tools_list = list(tools.values()) if isinstance(tools, dict) else (tools or [])
 
             payload = {
                 "model": current_model,
@@ -2041,6 +2141,7 @@ def ask_ollama_textual(
             tool_tokens = 0
             prompt_eval_count = 0
             prompt_eval_cached_count = 0
+            prompt_ms = 0
             eval_count = 0
             last_chunk_time = time.time()
             _stream_buf.clear()
@@ -2129,6 +2230,11 @@ def ask_ollama_textual(
                         prompt_eval_count = chunk.get("prompt_eval_count", 0)
                     if "prompt_eval_cached_count" in chunk:
                         prompt_eval_cached_count = chunk.get("prompt_eval_cached_count", 0)
+                    if chunk.get("prompt_ms"):
+                        prompt_ms = int(chunk["prompt_ms"])
+                    elif chunk.get("prompt_eval_duration"):
+                        # ollama-натив: микросекунды чистого префилла
+                        prompt_ms = int(int(chunk["prompt_eval_duration"]) / 1000)
                     if "eval_count" in chunk:
                         eval_count = chunk.get("eval_count", 0)
 
@@ -2279,10 +2385,13 @@ def ask_ollama_textual(
             set_context_pressure(last_req_ctx / current_ctx if current_ctx else 0.0,
                                  used=last_req_ctx, max_ctx=current_ctx)
             if prompt_eval_count:
+                if not prompt_ms and first_token_time:
+                    prompt_ms = int(ttft_val * 1000)
                 calibrate_token_estimator(
                     current_model, prompt_eval_count, prepared,
                     persist_path=os.path.join(session_path, "performance.log"),
                     cached_count=prompt_eval_cached_count,
+                    prompt_ms=prompt_ms or None,
                 )
             # Тихий срез для калибратора токенов: объёмы текста ↔ точные usage.
             try:
@@ -2578,6 +2687,15 @@ def ask_ollama_textual(
                 except Exception:
                     tool_args = {}
 
+                # Диспетчер: call_tool(name, arguments_json) → настоящий вызов.
+                _dispatch_err = None
+                if tool_name == tool_dispatch.DISPATCH_TOOL and tool_dispatch.dispatcher_enabled():
+                    _real_name, _real_args = tool_dispatch.unwrap_call_tool(tool_args)
+                    if _real_name is None:
+                        _dispatch_err = _real_args
+                    else:
+                        tool_name, tool_args = _real_name, _real_args
+
                 _add_tool(tool_name, json.dumps(tool_args, ensure_ascii=False)[:60], status="running")
 
                 sm.log_tool_call(session_path, tool_name, tool_args, "STARTED", status="running", call_id=tc_id)
@@ -2688,6 +2806,8 @@ def ask_ollama_textual(
                         "контекст впустую — работай с полученным; нужны свежие данные "
                         "— измени аргументы."
                     )
+                elif _dispatch_err is not None:
+                    tool_result = _dispatch_err
                 else:
                     tool_result = tm.call_tool(
                         tool_name,

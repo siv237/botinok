@@ -504,9 +504,13 @@ class OpenAIStreamResponse:
     формате Ollama /api/chat, чтобы код botinok работал без изменений.
     """
 
-    def __init__(self, resp):
+    def __init__(self, resp, t_start=None):
         self._resp = resp
         self.status_code = resp.status_code
+        # Замер TTFT: t_start — момент до POST. prompt_ms ≈ очередь + префилл:
+        # время до первого видимого токена. Нужен адаптивной оценке скорости.
+        self._t_start = t_start
+        self._first_tok_t = None
 
     def close(self):
         try:
@@ -573,6 +577,8 @@ class OpenAIStreamResponse:
             thought = (delta.get('reasoning_content') or delta.get('reasoning')
                        or delta.get('thinking') or '')
             token = delta.get('content') or ''
+            if (thought or token or delta.get('tool_calls')) and self._first_tok_t is None:
+                self._first_tok_t = time.monotonic()
             if thought or token:
                 yield json.dumps({
                     'message': {
@@ -604,7 +610,7 @@ class OpenAIStreamResponse:
                     },
                 })
             final_msg['tool_calls'] = tcs
-        yield json.dumps({
+        done_payload = {
             'message': final_msg,
             'done': True,
             'done_reason': finish_reason or 'stop',
@@ -614,7 +620,10 @@ class OpenAIStreamResponse:
                 'reasoning_tokens', 0),
             'eval_duration': 0,
             'total_duration': 0,
-        }, ensure_ascii=False).encode('utf-8')
+        }
+        if self._t_start is not None and self._first_tok_t is not None:
+            done_payload['prompt_ms'] = int((self._first_tok_t - self._t_start) * 1000)
+        yield json.dumps(done_payload, ensure_ascii=False).encode('utf-8')
 
 
 def _is_reasoning_rejection(status, text):
@@ -673,6 +682,7 @@ def chat_stream_request(sm, ollama_payload, timeout=300, verify_ssl=True):
     """POST на /v1/chat/completions со стримингом. Возвращает OpenAIStreamResponse."""
     pl = _to_openai_payload(ollama_payload, sm)
     _record_block_hashes(pl)
+    t_start = time.monotonic()
     resp = requests.post(
         _api_url(sm),
         json=pl,
@@ -689,10 +699,11 @@ def chat_stream_request(sm, ollama_payload, timeout=300, verify_ssl=True):
             # и сбрасываем настройку, чтобы не повторять ошибку каждый ход.
             pl.pop('reasoning_effort', None)
             _drop_bad_reasoning(sm)
+            t_start = time.monotonic()
             resp = requests.post(
                 _api_url(sm), json=pl, headers=_api_headers(sm), stream=True,
                 timeout=timeout, verify=verify_ssl)
-    return OpenAIStreamResponse(resp)
+    return OpenAIStreamResponse(resp, t_start=t_start)
 
 
 def chat_once(sm, ollama_payload, timeout=300, verify_ssl=True):

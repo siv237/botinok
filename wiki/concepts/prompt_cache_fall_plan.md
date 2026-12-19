@@ -82,6 +82,18 @@ ssh root@px "pct exec 321 -- tail -50 /root/.local/state/strata/launch/ud-iq4_xs
 
 Пер-request журнал (time/prompt/reused/duration) — `GET http://<engine>:8081/metrics?requests=all` (ключ в `/etc/strata-exporter.json` на px).
 
+## Интернет-разведка (доки Strata, 2026-12-19)
+
+Из открытых доков движка (DETAILS.md / HOW_IT_WORKS.md / MESSAGE_BOUNDARY_CACHE.md, версия 0.2.34, engine 0.1.84) следует:
+
+- **tools — это текст в начале промпта.** Chat-шаблон пишет схемы инструментов в топ промпта («The template writes tools at the top of the prompt, so that prompt would be read again from start»). Прямое подтверждение нашей probe C: любое изменение tools-поля (состав/порядок/описание) ломает token-префикс с первого токена → reused=0.
+- **Сопоставление кэша — строгий token-префикс чекпоинтов:** чекпоинты в RAM (до ~6) на каждом новом assistant-ходе и каждые 16K токенов промпта; чекпоинт применяется только если промпт начинается ровно с его токенов; корневой чекпоинт системного промпта держится постоянно. Отсюда reused = ровно прошлый prompt (движок заново читает свой output — свой чекпоинт на границе хода он не переиспользует глубже).
+- **Grammar-constrained decoding НЕТ.** Tool calls — текстовый парсинг `<function=NAME>`-разметки с восстановлением (`tool_call_recovery`, чинит битый JSON аргументов: trailing comma, одиночные кавычки, незакрытые скобки; имя угадывается только среди объявленных). Значит риск диспетчера (call_tool) не выше нативных tools: оба парсятся из текста. В стриме имя приезжает первым, аргументы потом — ранний аборт валиден.
+- **Родной механизм движка для динамических tools — `defer_loading` + `tool_reference`** (Anthropic-формат, только `/v1/messages`): инструмент объявлен, но не в промпте; его определение вставляется в промпт «где стоит» tool_result — «loading a tool leaves the prompt's start, and the prompt cache, unchanged». На `/v1/chat/completions` (наш путь) аналога нет → наш план «статичное tools-поле + схема в историю» — это тот же принцип, реализованный на стороне клиента.
+- Принцип «меняющееся — в конец» доки применяют и иначе: `effort_position: "end"`, `env_to_user` (env-блок в первое user-сообщение), пиннинг меняющихся штампов системника. Наш фикс FORGOTTEN_INDEX (user-роль, append-only) — в той же парадигме.
+- Тюнинг парковки (для «Следующего хода»): `--conversation-cache-mib/-slots` (LRU-парковка диалогов; при нехватке слотов клиент перечитывает весь промпт), `--prompt-cache-spread` (геометрическая сетка чекпоинтов от конца — для клиентов, переписывающих историю), `--prompt-cache-tail` (чекпоинт у хвоста), `STRATA_CACHE_MESSAGE_BOUNDARY=1` (чекпоинт на границе сообщений, префиксы ≥8K), `strata_prefix: {"messages":1}` (пин чекпоинта per-request).
+- `GET /metrics` содержит `conversation_cache` (parks/restores/evictions, возвращённые токены); `requests=all` в доках не документирован (наш эндпоинт работает — вероятно, новее доков).
+
 ## Следующий ход (движок, px)
 
 - Разобраться с `restores=1` при `parks=86` — похоже, парковка пишется, но слоты не возвращаются (или restore считается иначе). Кандидаты: поднять `conversation_cache_slots` (>4), включить disk tier (`disk_on=0`!), либо увеличить бюджет.

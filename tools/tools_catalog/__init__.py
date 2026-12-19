@@ -123,11 +123,22 @@ def catalog_text(tm) -> str:
     hint = ", ".join(always) if always else "—"
     extra = (" (session_memory — история сессии, главный инструмент при "
              "прерванном/вытесненном контексте)" if "session_memory" in always else "")
+    try:
+        from core.tool_dispatch import dispatcher_enabled
+        _disp = dispatcher_enabled()
+    except Exception:
+        _disp = False
+    if _disp:
+        scheme = ("его полная схема приедет сразу в ответе — вызывай "
+                  "call_tool(name=…, arguments_json=…)")
+    else:
+        scheme = ("его полная схема появится в следующем запросе и "
+                  "останется на всю сессию")
     return (
         "ИНСТРУМЕНТЫ (краткий каталог; схемы по запросу):\n"
         f"В твоём запросе всегда доступны: {hint}{extra}. "
         "Нужен инструмент из каталога — вызови tools(action=enable, name=…), "
-        "его полная схема появится в следующем запросе и останется на всю сессию. "
+        f"{scheme}. "
         "Включай только то, чем будешь пользоваться в этом ходе.\n"
         + "\n".join(catalog_lines(tm))
     )
@@ -157,11 +168,25 @@ def tools_catalog_tool(action: str = "list", name: str = "",
         if n not in known:
             return f"Error: неизвестный инструмент '{n}'. Есть: {', '.join(sorted(known))}"
         names = _load(sess)
+        try:
+            from core.tool_dispatch import dispatcher_enabled as _td_enabled, schema_hint as _td_hint
+            _td = _td_enabled()
+        except Exception:
+            _td = False
         if n in names:
+            if _td:
+                return f"ok: {n} уже включён. Полная схема:\n" + (_td_hint(tm, n) or "")
             return f"ok: {n} уже включён"
         names.add(n)
         _save(sess, names)
         desc = str(((tm._descriptions.get(n) or {}).get("function") or {}).get("description") or "")
+        if _td:
+            # Режим диспетчера: схема приезжает прямо здесь (в историю),
+            # tools-поле запроса не меняется — prompt-cache цел.
+            hint = _td_hint(tm, n)
+            return (f"ok: {n} включён (до конца сессии). Полная схема — "
+                    f"вызывай сразу: call_tool(name=\"{n}\", arguments_json=\"…\").\n"
+                    + (hint or f"Кратко: {desc[:300]}"))
         return (f"ok: {n} включён — его схема будет в следующем запросе (до конца сессии). "
                 + (f"Кратко: {desc[:300]}" if desc else ""))
 
