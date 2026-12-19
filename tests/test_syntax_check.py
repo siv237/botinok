@@ -67,20 +67,42 @@ def test_detection() -> None:
     check("normalize py", normalize_kind("PY") == "python" and normalize_kind("sh") == "bash")
 
 
+def _checker_available(kind: str) -> bool:
+    """Есть ли в этом окружении реальный чекер для kind (native или tree-sitter).
+    Без этого проверки js/sh/ts/yaml молча краснели бы там, где нет tree-sitter."""
+    if kind in ("python", "json", "toml", "xml"):
+        return True
+    if kind == "yaml":
+        try:
+            import yaml  # noqa: F401
+            return True
+        except ImportError:
+            pass
+    try:
+        from tree_sitter_language_pack import get_parser
+        get_parser(kind)
+        return True
+    except Exception:
+        return False
+
+
 def test_checkers() -> None:
     print("-- проверки синтаксиса --")
     good_bad = [
-        ("a.py", "def f():\n    return 1\n", "def f(:\n    pass\n"),
-        ("b.json", '{"a": 1}', '{"a": }'),
-        ("c.yaml", "a: 1\nb: [1, 2]\n", "a: [1, 2\n"),
-        ("d.toml", "x = 1\n", "x = \n"),
-        ("e.xml", "<a><b/></a>", "<a><b></a>"),
-        ("f.js", "const x = () => 1;\n", "const x = ( => ;\n"),
-        ("g.sh", "echo hi\n", "if [ 1 ]; then\n"),
-        ("h.ts", "const x: number = 1;\n", "const x: = ;\n"),
+        ("python", "a.py", "def f():\n    return 1\n", "def f(:\n    pass\n"),
+        ("json", "b.json", '{"a": 1}', '{"a": }'),
+        ("yaml", "c.yaml", "a: 1\nb: [1, 2]\n", "a: [1, 2\n"),
+        ("toml", "d.toml", "x = 1\n", "x = \n"),
+        ("xml", "e.xml", "<a><b/></a>", "<a><b></a>"),
+        ("javascript", "f.js", "const x = () => 1;\n", "const x = ( => ;\n"),
+        ("bash", "g.sh", "echo hi\n", "if [ 1 ]; then\n"),
+        ("typescript", "h.ts", "const x: number = 1;\n", "const x: = ;\n"),
     ]
     d = _sess()
-    for name, good, bad in good_bad:
+    for kind, name, good, bad in good_bad:
+        if not _checker_available(kind):
+            print(f"  [SKIP] {name}: нет чекера ({kind}) — контракт формы ошибок покрыт заглушкой ниже")
+            continue
         pg = _w(d, name, good)
         pb = _w(d, name.replace(".", "_bad."), bad)
         rg = check_syntax(path=pg)
@@ -135,6 +157,59 @@ def test_code_editor_integration() -> None:
     check("alias_lint", json.loads(r).get("action") == "check", r[:200])
 
 
+def test_treesitter_error_shape():
+    """Регресс (сессия 20261219_224432): на проде с tree-sitter errors[0] из
+    _check_treesitter был СПИСКОМ (_errors возвращает список, а его append-или)
+    → _advise падал с "'list' object has no attribute 'get'", хотя файл записан.
+    Тестируем tree-sitter-ветку заглушкой — без реального tree-sitter."""
+    print("\n--- treesitter: форма ошибок (заглушка вместо tree-sitter) ---")
+    import types
+
+    class Node:
+        def __init__(self, t, pt, missing=False, kids=()):
+            self.type = t
+            self.start_point = pt
+            self.is_missing = missing
+            self.children = list(kids)
+
+    class Tree:
+        def __init__(self):
+            self.root_node = Node("html", (0, 0), kids=[
+                Node("ERROR", (2, 4)),
+                Node("tag", (5, 1), missing=True, kids=[]),
+            ])
+
+    class Parser:
+        def parse(self, data):
+            return Tree()
+
+    stub = types.ModuleType("tree_sitter_language_pack")
+    stub.get_parser = lambda lang: Parser()
+    saved = sys.modules.get("tree_sitter_language_pack")
+    sys.modules["tree_sitter_language_pack"] = stub
+    try:
+        r = check_syntax(text="<div>\n<p>\n<<< >>>\n", kind="html")
+        check("ts_status_error", r["status"] == "error", str(r)[:200])
+        errs = r.get("errors") or []
+        check("ts_errors_nonempty", len(errs) >= 2, str(errs)[:200])
+        check("ts_errors_are_dicts", all(isinstance(e, dict) and "line" in e and "message" in e
+                                         for e in errs),
+              f"errors[0]={errs[0] if errs else None!r}")
+        # Интеграция: code_editor не должен падать в _advise на таких ошибках.
+        d = _sess()
+        p = code_editor(action="write", path="t.html",
+                        content="<div>\n<p>\n<<< >>>\n", session_path=d)
+        j = json.loads(p)
+        check("editor_write_ok_despite_ts_errors", j.get("ok") is True, str(j)[:250])
+        check("editor_advice_mentions_syntax", "Синтаксис" in j.get("_advice", ""),
+              j.get("_advice", ""))
+    finally:
+        if saved is not None:
+            sys.modules["tree_sitter_language_pack"] = saved
+        else:
+            sys.modules.pop("tree_sitter_language_pack", None)
+
+
 def main() -> int:
     print("=" * 70)
     print("syntax check + file kinds test")
@@ -143,6 +218,7 @@ def main() -> int:
     test_checkers()
     test_kind_override_and_binary()
     test_code_editor_integration()
+    test_treesitter_error_shape()
     print("=" * 70)
     if FAILURES:
         print(f"❌ ПРОВАЛЕНО: {len(FAILURES)} — {FAILURES}")

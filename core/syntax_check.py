@@ -102,10 +102,10 @@ def _check_treesitter(text: str, kind: str) -> Optional[List[Dict]]:
     while stack and len(errors) < 5:
         node = stack.pop()
         if node.type == "ERROR":
-            errors.append(_errors(node.start_point[0] + 1, node.start_point[1] + 1,
+            errors.extend(_errors(node.start_point[0] + 1, node.start_point[1] + 1,
                                   "синтаксическая ошибка"))
         elif node.is_missing:
-            errors.append(_errors(node.start_point[0] + 1, node.start_point[1] + 1,
+            errors.extend(_errors(node.start_point[0] + 1, node.start_point[1] + 1,
                                   f'ожидается "{node.type}"'))
         for child in reversed(node.children):
             stack.append(child)
