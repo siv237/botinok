@@ -2,6 +2,7 @@
   "name": "github",
   "entry": "github",
   "description": "Работа с GitHub API",
+  "catalog_hint": "GitHub API: issues, PR, коммиты, файлы репозиториев — когда работа с github.com; нужен токен в конфиге.",
   "schema": {
     "type": "function",
     "function": {

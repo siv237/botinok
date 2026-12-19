@@ -25,6 +25,9 @@
                     ``progress`` (``progress_callback``), ``dangerous_mode``;
   ``always_on``   — всегда в payload (ядро харнесса: tools/sign_step/...);
   ``description`` — короткое описание для каталога/автосхемы;
+  ``catalog_hint`` — строка для краткого каталога в системном промпте:
+                    «что делает — когда вызывать (и когда нет)»; при отсутствии
+                    каталог берёт первое предложение description;
   ``schema``      — полная OpenAI-схема функции (если нет — генерируется из
                     сигнатуры entry-функции: типы и обязательность из аннотаций).
 
@@ -138,6 +141,7 @@ class ToolSpec:
     danger: Tuple[str, ...] = ()     # классы опасности (см. DANGER_*)
     always_on: bool = False
     description: str = ""
+    catalog_hint: str = ""
     schema: Optional[dict] = None
     stamp: Tuple = ()                # отпечаток файлов папки (для горячей правки)
     synthetic: bool = False          # импорт по пути (кастомный tools_dir)
@@ -356,6 +360,9 @@ def _parse_manifest(folder: str, path: str, data: dict) -> ToolSpec:
         problem = _schema_problem(name, schema)
         if problem:
             raise ValueError(problem)
+    catalog_hint = data.get("catalog_hint")
+    if catalog_hint is not None and not isinstance(catalog_hint, str):
+        raise ValueError("catalog_hint должен быть строкой")
     if not os.path.isfile(os.path.join(os.path.dirname(path), README_FILE)):
         raise ValueError(f"нет {README_FILE}: папка инструмента обязана содержать "
                          "README с описанием для разработчика (образец: tools/_template)")
@@ -365,6 +372,7 @@ def _parse_manifest(folder: str, path: str, data: dict) -> ToolSpec:
         provides=tuple(dict.fromkeys(provides)),
         danger=tuple(dict.fromkeys(danger)), always_on=bool(data.get("always_on")),
         description=str(data.get("description") or "").strip(), schema=schema,
+        catalog_hint=str(catalog_hint or "").strip(),
         stamp=_folder_stamp(os.path.dirname(path)),
     )
 
@@ -503,6 +511,14 @@ def known_names(tools_dir: Optional[str] = None):
     """Все подключённые имена. При сбое скана — None (фильтровать нельзя)."""
     d = discover(tools_dir)
     return None if d.error else set(d.names())
+
+
+def catalog_hints(tools_dir: Optional[str] = None):
+    """catalog_hint каждого инструмента по имени. При сбое скана — None."""
+    d = discover(tools_dir)
+    if d.error:
+        return None
+    return {n: s.catalog_hint for n, s in d.specs.items() if s.catalog_hint}
 
 
 def danger_kinds(name: str, tools_dir: Optional[str] = None) -> Tuple[str, ...]:

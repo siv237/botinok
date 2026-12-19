@@ -9,6 +9,7 @@
     "session_write"
   ],
   "description": "Файлы и система",
+  "catalog_hint": "Файлы и система read-only: list/search/grep/read/info, sys/proc/svc/net — когда смотреть; менять — code_editor.",
   "schema": {
     "type": "function",
     "function": {

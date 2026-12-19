@@ -2,6 +2,7 @@
   "name": "journal",
   "entry": "journal_tool",
   "description": "Read-only анализ systemd journal через journalctl",
+  "catalog_hint": "Системный лог systemd journal (read-only journalctl) — когда диагностировать службы и падения на этой машине.",
   "schema": {
     "type": "function",
     "function": {

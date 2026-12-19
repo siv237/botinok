@@ -8,6 +8,7 @@
     "shell"
   ],
   "description": "Выполнение shell команд в отдельной PTY-сессии (dangerous mode)",
+  "catalog_hint": "Shell-команды в отдельной PTY (dangerous mode) — когда нужны настоящие команды; вывод читать action=read/search.",
   "schema": {
     "type": "function",
     "function": {

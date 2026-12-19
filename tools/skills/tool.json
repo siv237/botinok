@@ -2,6 +2,7 @@
   "name": "skills",
   "entry": "skills",
   "description": "Менеджер AI скиллов",
+  "catalog_hint": "Менеджер скиллов: поиск и подключение готовых инструкций — когда задача похожа на уже описанный навык.",
   "schema": {
     "type": "function",
     "function": {

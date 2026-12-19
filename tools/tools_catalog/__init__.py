@@ -97,19 +97,27 @@ def enabled_tools(session_path: Optional[str]):
 
 
 def catalog_lines(tm) -> list:
-    """Краткий каталог: имя — первое предложение описания (≤160 знаков)."""
+    """Краткий каталог: catalog_hint манифеста («что — когда вызывать»),
+    при его отсутствии — первое предложение description (≤160 знаков)."""
     lines = []
     try:
         defs = tm.get_tool_definitions()
         items = defs.items() if isinstance(defs, dict) else [(d["function"]["name"], d) for d in defs]
     except Exception:
         return lines
+    try:
+        from core.tool_discovery import catalog_hints
+        hints = catalog_hints() or {}
+    except Exception:
+        hints = {}
     always = _always_on()
     for name, d in sorted(items):
         if name in always:
             continue
-        desc = str(((d or {}).get("function") or {}).get("description") or "")
-        first = desc.split(". ")[0].split(";")[0].strip().rstrip(".")
+        first = str(hints.get(name) or "").strip()
+        if not first:
+            desc = str(((d or {}).get("function") or {}).get("description") or "")
+            first = desc.split(". ")[0].split(";")[0].strip().rstrip(".")
         if len(first) > 160:
             first = first[:157] + "..."
         lines.append(f"- {name}: {first}")

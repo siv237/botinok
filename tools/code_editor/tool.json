@@ -9,6 +9,7 @@
     "session_write"
   ],
   "description": "Единый редактор файлов",
+  "catalog_hint": "Правка файлов: read/write/replace (read с offset/limit, write/replace с sha256-метой) — когда менять содержимое файла.",
   "schema": {
     "type": "function",
     "function": {

@@ -9,6 +9,7 @@
     "session_output"
   ],
   "description": "Legacy-алиас web (HTTP-запросы, JSON, файлы)",
+  "catalog_hint": "Legacy HTTP-клиент (jq_filter, методы, тело) — лучше web; включай только если нужен именно legacy-синтаксис curl.",
   "schema": {
     "type": "function",
     "function": {

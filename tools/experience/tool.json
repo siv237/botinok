@@ -2,6 +2,7 @@
   "name": "experience",
   "entry": "experience",
   "description": "База опыта работы",
+  "catalog_hint": "База опыта: искать прошлые решения и ошибки — перед нестандартной задачей; записывать — после неочевидного решения.",
   "schema": {
     "type": "function",
     "function": {

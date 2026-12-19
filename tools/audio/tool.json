@@ -5,6 +5,7 @@
     "session_path"
   ],
   "description": "Анализ аудио мультимодальной (omni) моделью",
+  "catalog_hint": "Аудио: прослушать/разобрать звуковой файл omni-моделью — когда есть .mp3/.wav/.ogg и надо понять содержимое; нужна omni-модель.",
   "schema": {
     "type": "function",
     "function": {

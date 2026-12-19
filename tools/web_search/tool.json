@@ -6,6 +6,7 @@
     "progress"
   ],
   "description": "Поиск информации в интернете через DuckDuckGo (использует lynx)",
+  "catalog_hint": "Поиск в интернете (DuckDuckGo) — когда нет точного URL; читать найденное — web или open_url.",
   "schema": {
     "type": "function",
     "function": {

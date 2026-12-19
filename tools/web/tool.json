@@ -9,6 +9,7 @@
     "session_output"
   ],
   "description": "Единый добыватель данных из сети",
+  "catalog_hint": "Сеть: auto/open/extract/search/downloads — главный для любых интернет-данных; заменяет web_search/open_url/web_extract/curl.",
   "schema": {
     "type": "function",
     "function": {

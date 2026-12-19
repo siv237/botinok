@@ -6,6 +6,7 @@
     "progress"
   ],
   "description": "Открыть ссылку и извлечь текст со страницы (использует lynx -dump)",
+  "catalog_hint": "Прочитать текст одной страницы по известному URL (lynx) — когда ссылка уже есть; искать — web_search, прочее — web.",
   "schema": {
     "type": "function",
     "function": {
