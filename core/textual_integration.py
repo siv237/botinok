@@ -527,11 +527,16 @@ FORGOTTEN_BLOCK_HEADER = (
 
 
 def _build_forgotten_block(session_path, first_kept_ts):
-    """Одна system-реплика «скользящее окно о забытом» (регенерируется целиком).
+    """Реплика «указатель на забытое» — append-only реестр (forgotten_index.json).
 
-    Строки — окна вызовов модели (core.session_digest), вытесненные из контекста;
-    древние строки иерархически сворачиваются в одну. Бюджет — FORGOTTEN_BLOCK_BUDGET
-    токенов. Пустая строка — Digest недоступен или вытеснять нечего.
+    Строки — окна вызовов модели (core.session_digest). Каждое завершённое окно
+    публикуется в реестр ровно один раз и больше не переписывается: блок может
+    только расти хвостом, поэтому wire промпта остаётся строгим расширением
+    прошлого запроса и prompt-cache движка не сбрасывается (регресс 2026-12-19:
+    полная регенерация блока каждый раунд обнуляла кеш всего диалога).
+    Последний окно может ещё достраиваться — не публикуем, пока не появится
+    следующее. Перебор бюджета сворачивает древние строки в одну (редко).
+    Пустая строка — Digest недоступен или публиковать нечего.
     """
     try:
         from core import session_digest
@@ -545,39 +550,58 @@ def _build_forgotten_block(session_path, first_kept_ts):
         w for w in windows
         if w.ts_end and (not first_kept_ts or w.ts_end <= first_kept_ts)
     ]
+    if windows and forgotten and forgotten[-1] is windows[-1]:
+        forgotten = forgotten[:-1]
     if not forgotten:
         return ""
-    lines = session_digest.build_digest_lines(forgotten)
-    entries = [lines[i] + "\n" + lines[i + 1] for i in range(0, len(lines) - 1, 2)]
-    if len(lines) % 2:
-        entries.append(lines[-1])
+    ledger_path = os.path.join(session_path, "forgotten_index.json")
+    try:
+        with open(ledger_path, encoding="utf-8") as f:
+            ledger = json.load(f)
+        if not isinstance(ledger, list):
+            ledger = []
+    except (OSError, json.JSONDecodeError):
+        ledger = []
+    emitted = {str(e.get("k")) for e in ledger}
+    changed = False
+    for w in forgotten:
+        key = f"{w.window_id}:{w.ts_end}"
+        if key in emitted:
+            continue
+        ledger.append({"k": key, "l": session_digest.build_digest_lines([w])})
+        emitted.add(key)
+        changed = True
+    if changed:
+        try:
+            tmp = ledger_path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(ledger, f, ensure_ascii=False)
+            os.replace(tmp, ledger_path)
+        except OSError:
+            pass
+    if not ledger:
+        return ""
+    entries = [list(e.get("l") or []) for e in ledger if e.get("l")]
     budget = max(100, FORGOTTEN_BLOCK_BUDGET - _estimate_tokens(FORGOTTEN_BLOCK_HEADER))
-    kept = []
+    kept: list = []
     used = 0
-    merged_src = []
+    merged_src: list = []
     for entry in reversed(entries):
-        t = _estimate_tokens(entry)
+        t = _estimate_tokens("\n".join(entry))
         if kept and used + t > budget:
-            merged_src.append(entry)
+            merged_src = entry + merged_src
             continue
         kept.insert(0, entry)
         used += t
-    def _assemble():
-        parts = [FORGOTTEN_BLOCK_HEADER]
-        if merged_src:
-            try:
-                parts.append(session_digest.merge_old_lines(list(reversed(merged_src))))
-            except Exception:
-                pass
-        parts.extend(kept)
-        return "\n".join(parts)
-
-    result = _assemble()
-    # округление оценки по частям может дать перебор — подгоняем по собранному блоку
-    while len(kept) > 1 and _estimate_tokens(result) > FORGOTTEN_BLOCK_BUDGET:
-        merged_src.append(kept.pop(0))
-        result = _assemble()
-    return result
+    parts = [FORGOTTEN_BLOCK_HEADER]
+    if merged_src:
+        try:
+            parts.append(session_digest.merge_old_lines(merged_src))
+        except Exception:
+            pass
+    for entry in kept:
+        parts.extend(entry)
+    return "\n".join(parts)
 
 
 def _prepare_messages_for_ollama(sm, session_path, messages, num_ctx, reserve_tokens=1200):
@@ -649,29 +673,37 @@ def _prepare_messages_for_ollama(sm, session_path, messages, num_ctx, reserve_to
             artifact_path = sm.save_artifact(session_path, artifact_name, json.dumps(list(reversed(dropped)), ensure_ascii=False, indent=2))
         except Exception:
             artifact_path = f"./artifacts/{artifact_name}"
-    # блок «забытого» вместо старой notice: собирается по границам вытеснения,
-    # регенерируется на каждый запрос целиком (в историю не пишется)
-    first_kept_ts = ""
-    for m in kept:
-        ts = str(m.get("timestamp") or "")
-        if ts:
-            first_kept_ts = ts
-            break
-    if kept and not first_kept_ts:
-        dts = [str(m.get("timestamp") or "") for m in dropped if m.get("timestamp")]
-        first_kept_ts = max(dts) if dts else ""
-    block = _build_forgotten_block(session_path, first_kept_ts)
+    # Блок «забытого» имеет смысл только когда что-то реально вытеснено:
+    # раньше он собирался на каждый запрос (при отсутствии timestamp в истории
+    # «забытыми» считались все окна), и даже append-only хвостовой блок ронял
+    # переиспользование кэша движка на всём своём размере каждый раунд
+    # (регресс 2026-12-19). Теперь — только при ненулевом dropped.
+    block = ""
+    if dropped:
+        first_kept_ts = ""
+        for m in kept:
+            ts = str(m.get("timestamp") or "")
+            if ts:
+                first_kept_ts = ts
+                break
+        if kept and not first_kept_ts:
+            dts = [str(m.get("timestamp") or "") for m in dropped if m.get("timestamp")]
+            first_kept_ts = max(dts) if dts else ""
+        block = _build_forgotten_block(session_path, first_kept_ts)
     if block:
-        # Блок «забытого» регенерируется на каждый запрос — держим его в хвосте,
-        # иначе он сдвигает префикс промпта и обнуляет кеш.
-        trimmed = trimmed + [{"role": "system", "content": block}]
+        # Блок «забытого» регенерируется на каждый запрос — держим его в самом
+        # хвосте И НЕ system-ролью: openai-адаптер склеивает все system-реплики
+        # в голову промпта, и регенерируемый индекс в голове сдвигал префикс и
+        # обнулял кеш всего диалога (регресс 2026-12-19: reused замирал на
+        # размере статичной головы на каждый tool-раунд).
+        trimmed = trimmed + [{"role": "user", "content": block}]
     elif dropped:
         notice = {
-            "role": "system",
+            "role": "user",
             "content": (
                 "Контекст был автоматически сокращён, чтобы избежать переполнения. "
                 f"Старые сообщения сохранены в артефакт: {artifact_path}"
-            )
+            ),
         }
         trimmed = trimmed + [notice]
     return trimmed

@@ -10,6 +10,7 @@
 При backend = openai все запросы идут на {baseurl}/v1/chat/completions,
 стрим конвертируется из SSE в формат Ollama /api/chat на лету.
 """
+import hashlib
 import json
 import os
 import time
@@ -637,9 +638,41 @@ def _drop_bad_reasoning(sm):
         pass
 
 
+def _block_hashes(pl):
+    """Хеши блоков итогового wire-промпта в порядке следования: system-склейка,
+    tools, затем каждое не-system сообщение. Префикс-инвариант кэша: список
+    хешей раунда N обязан быть префиксом списка раунда N+1; первое расхождение
+    — мутатор prompt-cache."""
+    msgs = pl.get('messages') or []
+    sys_blk = "\n\n".join(str(m.get('content') or '') for m in msgs if m.get('role') == 'system')
+    out = []
+    if sys_blk:
+        out.append('S:' + hashlib.sha256(sys_blk.encode('utf-8')).hexdigest()[:16])
+    if pl.get('tools'):
+        out.append('T:' + hashlib.sha256(json.dumps(pl['tools'], ensure_ascii=False).encode('utf-8')).hexdigest()[:16])
+    for m in msgs:
+        if m.get('role') != 'system':
+            out.append(hashlib.sha256(json.dumps(m, ensure_ascii=False, sort_keys=True).encode('utf-8')).hexdigest()[:16])
+    return out
+
+
+def _record_block_hashes(pl):
+    """Если задан BOTINOK_PROMPT_BLOCKS — JSONL с хешами блоков каждого wire."""
+    path = os.environ.get('BOTINOK_PROMPT_BLOCKS')
+    if not path:
+        return
+    try:
+        with open(path, 'a', encoding='utf-8') as f:
+            f.write(json.dumps({'t': time.time(), 'model': pl.get('model'),
+                                'blocks': _block_hashes(pl)}, ensure_ascii=False) + '\n')
+    except OSError:
+        pass
+
+
 def chat_stream_request(sm, ollama_payload, timeout=300, verify_ssl=True):
     """POST на /v1/chat/completions со стримингом. Возвращает OpenAIStreamResponse."""
     pl = _to_openai_payload(ollama_payload, sm)
+    _record_block_hashes(pl)
     resp = requests.post(
         _api_url(sm),
         json=pl,

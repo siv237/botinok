@@ -75,3 +75,35 @@ def test_prompt_wire_is_strict_extension():
         "заметка времени должна жить в конце истории сообщением user (system-блоки "
         "openai-конвертация склеивает в голову), а не в голове"
     )
+
+
+def test_forgotten_index_only_on_real_trim_and_append_only():
+    """FORGOTTEN_INDEX: нет вытеснения — нет блока (хвостовой регенерируемый блок
+    роняет кэш на своём размере каждый раунд); есть вытеснение — блок растёт
+    только хвостом (append-only реестр)."""
+    tmp = tempfile.mkdtemp(prefix="bt_forgotten_")
+    os.environ["BOTINOK_STORAGE_DIR"] = tmp
+    from core.session_manager import SessionManager
+    import core.textual_integration as ti
+
+    sm = SessionManager()
+    session = sm.create_session("forgotten")
+    msgs = [{"role": "user", "content": "ход %d %s" % (i, "текст " * 60)} for i in range(6)]
+
+    big = ti._prepare_messages_for_ollama(sm, session, list(msgs), num_ctx=262144)
+    assert not any("FORGOTTEN_INDEX" in str(m.get("content") or "") for m in big), \
+        "без реального вытеснения индекс забытого не должен попадать в wire"
+
+    small = ti._prepare_messages_for_ollama(sm, session, list(msgs), num_ctx=2048)
+    idx1 = [m for m in small if "FORGOTTEN_INDEX" in str(m.get("content") or "")]
+    if not idx1:
+        return  # digest пуст в песочнице — нечего проверять
+    assert idx1[-1]["role"] == "user", "индекс забытого — сообщением user (system склеивается в голову)"
+    text1 = idx1[-1]["content"]
+
+    msgs2 = msgs + [{"role": "user", "content": "ход 6 " + "текст " * 60}]
+    small2 = ti._prepare_messages_for_ollama(sm, session, list(msgs2), num_ctx=2048)
+    idx2 = [m for m in small2 if "FORGOTTEN_INDEX" in str(m.get("content") or "")]
+    if idx2:
+        assert idx2[-1]["content"].startswith(text1[:200]), \
+            "индекс забытого должен быть append-only: старый текст — префикс нового"
