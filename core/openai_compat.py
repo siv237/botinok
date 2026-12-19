@@ -18,6 +18,8 @@ from concurrent.futures import ThreadPoolExecutor
 
 import requests
 
+from core import net_meter
+
 
 def is_openai_backend(sm):
     try:
@@ -577,6 +579,13 @@ class OpenAIStreamResponse:
             thought = (delta.get('reasoning_content') or delta.get('reasoning')
                        or delta.get('thinking') or '')
             token = delta.get('content') or ''
+            n_model = len(thought) + len(token)
+            for tc in delta.get('tool_calls') or []:
+                fa = (tc.get('function') or {}).get('arguments')
+                if fa:
+                    n_model += len(fa)
+            if n_model:
+                net_meter.add_model_chars(n_model)
             if (thought or token or delta.get('tool_calls')) and self._first_tok_t is None:
                 self._first_tok_t = time.monotonic()
             if thought or token:

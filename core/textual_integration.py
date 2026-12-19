@@ -2247,6 +2247,7 @@ def ask_ollama_textual(
                             streaming_tool_tokens += 1
                             if not msg.get("content") and not msg.get("thinking"):
                                 if token:
+                                    net_meter.add_model_chars(len(str(token)))
                                     streaming_tool_text += str(token)
                                     if _tool_stream_has_payload(streaming_tool_text) and not round_silent:
                                         _append_chunk(tool_stream_json=streaming_tool_text)
@@ -2311,6 +2312,17 @@ def ask_ollama_textual(
                     tc_list = msg.get("tool_calls")
                     if tc_list:
                         tool_calls.extend(tc_list)
+                        for tc in tc_list:
+                            a = (tc.get("function") or {}).get("arguments")
+                            if isinstance(a, str):
+                                net_meter.add_model_chars(len(a))
+                            elif isinstance(a, dict):
+                                net_meter.add_model_chars(
+                                    len(json.dumps(a, ensure_ascii=False)))
+
+                    n_model = len(thought) + len(token)
+                    if n_model:
+                        net_meter.add_model_chars(n_model)
 
                     if chunk.get("done"):
                         done_reason = str(chunk.get("done_reason") or "")

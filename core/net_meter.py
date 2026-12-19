@@ -40,6 +40,11 @@ _ctok_total = 0
 # Опорные точки (время, накопленный приём) для расчёта живой скорости.
 _recv_samples: "deque[tuple[float, int]]" = deque(maxlen=256)
 
+# Символы, которые МОДЕЛЬ реально передала (content/thinking/аргументы
+# tool_calls) — по ним панель считает «Скорость приёма» в ток/с: байты SSE
+# надуваются JSON-конвертами, а видимые буферы не видят стрим аргументов.
+_model_samples: "deque[tuple[float, int]]" = deque(maxlen=512)
+
 
 def format_bytes(n) -> str:
     """Человекочитаемый объём: Б → КБ → МБ."""
@@ -109,6 +114,33 @@ def add_usage(prompt_tokens: int, completion_tokens: int) -> None:
         _ctok_turn += c
         _ptok_total += p
         _ctok_total += c
+
+
+def add_model_chars(n: int) -> None:
+    """Отметить n символов модельского вывода, извлечённых парсером стрима."""
+    if not n or n <= 0:
+        return
+    now = time.time()
+    with _lock:
+        _model_samples.append((now, n))
+
+
+def model_char_rate(window: float = 3.0, max_gap: float = 1.0) -> float:
+    """Символов модели в секунду за последние `window` секунд (без пауз)."""
+    now = time.time()
+    with _lock:
+        samples = [(t, n) for t, n in _model_samples if now - t <= window]
+    if len(samples) < 2:
+        return 0.0
+    total = sum(n for _, n in samples)
+    active = 0.0
+    for (t0, _), (t1, _) in zip(samples, samples[1:]):
+        gap = t1 - t0
+        if 0 < gap <= max_gap:
+            active += gap
+    if active <= 0:
+        return 0.0
+    return total / active
 
 
 def recv_rate(window: float = 3.0, max_gap: float = 1.0) -> float:
