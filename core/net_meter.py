@@ -144,10 +144,14 @@ def model_char_rate(window: float = 3.0, min_span: float = 1.0) -> float:
     while start > 0 and samples[start - 1][0] >= now - window:
         start -= 1
     recent = samples[start:]
+    if not recent:
+        return 0.0
     # Расширяем назад до min_span покрытия, пока есть более старые сэмплы.
     while recent and (recent[-1][0] - recent[0][0]) < min_span and start > 0:
         start -= 1
         recent = samples[start:]
+    if len(recent) < 2:
+        return 0.0
     span = recent[-1][0] - recent[0][0]
     if span <= 0:
         return 0.0

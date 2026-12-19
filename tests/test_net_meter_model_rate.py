@@ -48,6 +48,12 @@ def main():
     net_meter._model_samples.clear()
     net_meter._model_samples.append((time.time() - 10.0, 500))
     check("stale_expired", net_meter.model_char_rate(window=3.0) == 0.0)
+    # Регресс IndexError: оба сэмпла старше окна — recent пуст.
+    net_meter._model_samples.clear()
+    t = time.time()
+    net_meter._model_samples.append((t - 8.0, 1))
+    net_meter._model_samples.append((t - 3.05, 1))
+    check("all_outside_window_zero", net_meter.model_char_rate(window=3.0) == 0.0)
     print("\n" + ("OK" if not FAILURES else "FAILED: " + ", ".join(FAILURES)))
     return 1 if FAILURES else 0
 
