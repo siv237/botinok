@@ -18,8 +18,6 @@ from concurrent.futures import ThreadPoolExecutor
 
 import requests
 
-from core import net_meter
-
 
 def is_openai_backend(sm):
     try:
@@ -579,30 +577,35 @@ class OpenAIStreamResponse:
             thought = (delta.get('reasoning_content') or delta.get('reasoning')
                        or delta.get('thinking') or '')
             token = delta.get('content') or ''
-            n_model = len(thought) + len(token)
+            tool_arg_chars = 0
             for tc in delta.get('tool_calls') or []:
                 fa = (tc.get('function') or {}).get('arguments')
                 if fa:
-                    n_model += len(fa)
-            if n_model:
-                net_meter.add_model_chars(n_model)
+                    tool_arg_chars += len(fa)
             if (thought or token or delta.get('tool_calls')) and self._first_tok_t is None:
                 self._first_tok_t = time.monotonic()
             if thought or token:
-                yield json.dumps({
+                out = {
                     'message': {
                         'role': 'assistant',
                         'content': token,
                         'thinking': thought,
                     },
-                }, ensure_ascii=False).encode('utf-8')
+                }
+                if tool_arg_chars:
+                    out['tool_delta_chars'] = tool_arg_chars
+                yield json.dumps(out, ensure_ascii=False).encode('utf-8')
             elif delta.get('tool_calls'):
                 # Пульс активности: модель стримит аргументы инструмента
                 # (может идти минуты без единого «видимого» токена). Строка
                 # нужна, чтобы харнес видел жизнь в потоке и не кричал «зависло».
+                # tool_delta_chars — длина аргументов в этом чанке: единый
+                # счётчик «Скорости приёма» ведёт TUI-цикл, здесь только
+                # передаём метрику, чтобы не считать дважды.
                 yield json.dumps({
                     'message': {'role': 'assistant'},
                     'tool_delta': True,
+                    'tool_delta_chars': tool_arg_chars,
                 }, ensure_ascii=False).encode('utf-8')
 
         final_msg = {'role': 'assistant'}
@@ -623,6 +626,9 @@ class OpenAIStreamResponse:
             'message': final_msg,
             'done': True,
             'done_reason': finish_reason or 'stop',
+            # аргументы tool_calls уже засчитаны по дельтам в потоке —
+            # TUI-цикл не должен считать их второй раз на done-чанке
+            'tool_args_streamed': bool(tool_calls_acc),
             'prompt_eval_count': usage.get('prompt_tokens', 0),
             'eval_count': usage.get('completion_tokens', 0),
             'prompt_eval_cached_count': (usage.get('prompt_tokens_details') or {}).get(

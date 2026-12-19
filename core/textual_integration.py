@@ -2312,15 +2312,17 @@ def ask_ollama_textual(
                     tc_list = msg.get("tool_calls")
                     if tc_list:
                         tool_calls.extend(tc_list)
-                        for tc in tc_list:
-                            a = (tc.get("function") or {}).get("arguments")
-                            if isinstance(a, str):
-                                net_meter.add_model_chars(len(a))
-                            elif isinstance(a, dict):
-                                net_meter.add_model_chars(
-                                    len(json.dumps(a, ensure_ascii=False)))
+                        if not chunk.get("tool_args_streamed"):
+                            for tc in tc_list:
+                                a = (tc.get("function") or {}).get("arguments")
+                                if isinstance(a, str):
+                                    net_meter.add_model_chars(len(a))
+                                elif isinstance(a, dict):
+                                    net_meter.add_model_chars(
+                                        len(json.dumps(a, ensure_ascii=False)))
 
-                    n_model = len(thought) + len(token)
+                    n_model = (len(thought) + len(token)
+                               + int(chunk.get("tool_delta_chars") or 0))
                     if n_model:
                         net_meter.add_model_chars(n_model)
 
