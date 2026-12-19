@@ -937,7 +937,17 @@ def ask_ollama_stealth(model, messages, session_path, step_num, num_ctx=8192, re
             if model in MODELS_NO_TOOLS:
                 _ensure_chat_only_system_message(messages)
 
+            sm.append_turn_time_note(session_path, messages)
             payload["messages"] = _prepare_messages_for_ollama(sm, session_path, messages, num_ctx=num_ctx)
+
+            _pdump = os.environ.get("BOTINOK_PROMPT_DUMP")
+            if _pdump:
+                try:
+                    os.makedirs(_pdump, exist_ok=True)
+                    with open(os.path.join(_pdump, f"prompt_{int(time.time()*1000)}.json"), "w", encoding="utf-8") as _pf:
+                        json.dump(payload, _pf, ensure_ascii=False)
+                except Exception:
+                    pass
 
             # If we discovered this model can't do tools, ensure payload doesn't include them.
             if model in MODELS_NO_TOOLS and payload.get("tools") is not None:
@@ -1528,7 +1538,6 @@ def main():
                                                     RESUME_LAST_ANSWER=resume_last_answer)
 
         messages = [
-            {"role": "system", "content": system_time_msg},
             {"role": "system", "content": session_location_msg},
             {"role": "system", "content": session_files_msg},
             {"role": "system", "content": tool_policy_msg},
@@ -1781,7 +1790,6 @@ def main():
     broken_tools_msg = sm.load_prompt(session_path, "broken_tools", BROKEN_TOOLS_INFO=broken_tools_info) if broken_tools_info else ""
 
     messages = [
-        {"role": "system", "content": system_time_msg},
         {"role": "system", "content": session_location_msg},
         {"role": "system", "content": session_files_msg},
         {"role": "system", "content": tool_policy_msg},

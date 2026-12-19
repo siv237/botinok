@@ -56,6 +56,7 @@
 - [concepts/context_management.md](concepts/context_management.md) — обрезка, переполнение, SESSION_PROTOCOL, детекция зацикливания
 - [concepts/context_memory_research.md](concepts/context_memory_research.md) — изыскания: механическая память сессии без LLM-суммаризации, окна-дайджесты, sign_step; draft
 - [concepts/harness_eval_plan.md](concepts/harness_eval_plan.md) — план измерения и улучшения харнеса: фиксированная модель, слайсы по категориям, абляции узлов, PawBench-методология; draft
+- [concepts/prompt_cache_fall_plan.md](concepts/prompt_cache_fall_plan.md) — протокол исследования падения prompt-кэша: улики с движка px, гипотезы H1–H5, дамп-дифф промпта, критерии приёмки; draft
 - [concepts/function_calling.md](concepts/function_calling.md) — механика tool-calls в потоке агента
 - [concepts/tool_plugins.md](concepts/tool_plugins.md) — инструменты как плагины: папка + манифест `tool.json`, подключение/отключение на лету, контракт `provides`, автосхема
 - [concepts/dangerous_mode.md](concepts/dangerous_mode.md) — безопасность: dangerous mode и подтверждения

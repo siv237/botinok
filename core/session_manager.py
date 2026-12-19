@@ -474,6 +474,35 @@ class SessionManager:
                     except Exception:
                         pass
 
+    def append_turn_time_note(self, session_path: str, messages: list) -> None:
+        """Живое время — постоянным сообщением в конец истории, раз на ход.
+
+        В голове промпта timestamp ломал prompt-cache на каждый пользовательский
+        ход, а мимолётный хвостовой блок ломает strict-extension переиспользование
+        KV у Strata/llama.cpp-движков (прошлый запрос обязан быть полным префиксом
+        нового). Роль — user: openai-совместимая конвертация склеивает все
+        system-сообщения в один блок в голове, и system-заметка уехала бы обратно.
+        Добавляем только когда последнее сообщение — user (начало хода), чтобы
+        внутри tool-раундов wire оставался строгим расширением без лишнего мусора.
+        """
+        if not messages or messages[-1].get("role") != "user":
+            return
+        if str(messages[-1].get("content") or "").startswith("Текущее системное время"):
+            return
+        try:
+            now = datetime.now().astimezone()
+            note = self.load_prompt(session_path, "system_time",
+                                    TIMESTAMP=now.isoformat(),
+                                    TZNAME=now.tzname() or "unknown")
+        except Exception:
+            note = ""
+        if note:
+            messages.append({"role": "user", "content": note})
+            try:
+                self.update_context(session_path, "user", note)
+            except Exception:
+                pass
+
     def load_prompt(self, session_path: str, prompt_name: str, **variables) -> str:
         """Загружает промпт из папки сессии и подставляет переменные."""
         prompt_file = os.path.join(session_path, "prompts", f"{prompt_name}.txt")

@@ -42,9 +42,12 @@ from urllib.parse import parse_qs, parse_qsl, quote, urlencode, urljoin, urlpars
 import httpx
 
 try:
-    from selectolax.parser import HTMLParser
+    from selectolax.lexbor import LexborHTMLParser as HTMLParser
 except ImportError:  # pragma: no cover
-    HTMLParser = None
+    try:
+        from selectolax.parser import HTMLParser
+    except ImportError:  # pragma: no cover
+        HTMLParser = None
 
 try:
     from tools import download_manager as _dlm
@@ -1139,6 +1142,7 @@ def _action_proxy(sub: str, proxy, no_proxy, scope, url, session_path) -> str:
 
 def _html_to_markdown(html_text: str) -> str:
     if HTMLParser is None:
+        html_text = re.sub(r"(?is)<(style|script|noscript)\b.*?</\1\s*>", " ", html_text)
         return re.sub(r"<[^>]+>", " ", html_text)
     tree = HTMLParser(html_text)
     for sel in ("script", "style", "noscript", "nav", "header", "footer",

@@ -1,0 +1,77 @@
+#!/usr/bin/env python3
+"""Инвариант prompt-cache: wire следующего запроса — строгое расширение прошлого.
+
+Strata/llama.cpp-движки переиспользуют KV-кэш только когда предыдущий запрос
+является полным префиксом нового (исследование 2026-12-19,
+wiki/concepts/prompt_cache_fall_plan.md). Любой мимолётный блок в голове или
+хвосте (живой timestamp, регенерируемая памятка) обнуляет кэш всего диалога.
+
+Запуск: venv/bin/python -m pytest tests/test_prompt_append_only.py -q
+"""
+
+import json
+import os
+import sys
+import tempfile
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, ROOT)
+
+
+class FakeResponse:
+    status_code = 200
+
+    def iter_lines(self):
+        yield json.dumps({"message": {"role": "assistant", "content": "ок"},
+                          "done": True, "done_reason": "stop",
+                          "prompt_eval_count": 10, "eval_count": 1}).encode("utf-8")
+
+    def close(self):
+        pass
+
+    def json(self):
+        return {}
+
+    @property
+    def text(self):
+        return ""
+
+
+def test_prompt_wire_is_strict_extension():
+    tmp = tempfile.mkdtemp(prefix="bt_appendonly_")
+    os.environ["BOTINOK_STORAGE_DIR"] = tmp
+    import botinok
+    from core.session_manager import SessionManager
+
+    sm = SessionManager()
+    session = sm.create_session("append-only")
+
+    captured = []
+
+    def fake_post(url, json=None, **kwargs):  # noqa: A002
+        captured.append(json)
+        return FakeResponse()
+
+    original = botinok.requests.post
+    botinok.requests.post = fake_post
+    try:
+        messages = [{"role": "user", "content": "первый ход"}]
+        botinok.ask_ollama_stealth("probe-model", messages, session, 1, num_ctx=8192)
+        messages.append({"role": "user", "content": "второй ход"})
+        botinok.ask_ollama_stealth("probe-model", messages, session, 2, num_ctx=8192)
+    finally:
+        botinok.requests.post = original
+
+    assert len(captured) >= 2, f"ожидалось >=2 запроса, перехвачено {len(captured)}"
+    w1 = captured[0]["messages"]
+    w2 = captured[1]["messages"]
+    assert len(w2) > len(w1), f"wire не вырос: {len(w1)} → {len(w2)}"
+    assert w1 == w2[:len(w1)], (
+        "wire второго запроса НЕ является строгим расширением первого — "
+        "prompt-cache будет обнулён. Первое отличие: "
+        f"{next((i for i in range(len(w1)) if w1[i] != w2[i]), None)}"
+    )
+    assert w2[-1].get("role") == "user" and str(w2[-1].get("content") or "").startswith("Текущее системное время"), (
+        "заметка времени должна жить в конце истории сообщением user (system-блоки "
+        "openai-конвертация склеивает в голову), а не в голове"
+    )

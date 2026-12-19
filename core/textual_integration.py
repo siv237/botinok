@@ -1818,6 +1818,7 @@ def ask_ollama_textual(
             # Памятка о подключённых скиллах — живая, перезаписывается каждый раунд:
             # переживает overflow-reset (messages.clear()) и возвращается при resume.
             refresh_skills_active_note(messages, session_path)
+            sm.append_turn_time_note(session_path, messages)
             prepared = _prepare_messages_for_ollama(sm, session_path, messages, num_ctx=current_ctx)
             session_ctx_est = _estimate_messages_tokens(prepared)
             _cs = get_compression_stats()
@@ -1865,6 +1866,15 @@ def ask_ollama_textual(
             elif payload.get("tools") is not None:
                 payload.pop("tools", None)
             apply_native_think(sm, payload)
+
+            _pdump = os.environ.get("BOTINOK_PROMPT_DUMP")
+            if _pdump:
+                try:
+                    os.makedirs(_pdump, exist_ok=True)
+                    with open(os.path.join(_pdump, f"prompt_{int(time.time()*1000)}.json"), "w", encoding="utf-8") as _pf:
+                        json.dump(payload, _pf, ensure_ascii=False)
+                except Exception:
+                    pass
 
             _update_stats(status="Generating...")
 
