@@ -2808,14 +2808,17 @@ class BotinokTextualApp(botinok_themes.ThemedAppMixin, App):
         lines.append(row("Модель получила всего:", tokrow(snap.get('ptok_total'), prompt_live)))
         lines.append(row("Модель отдала всего:", tokrow(snap.get('ctok_total'), ctx_proj)))
         # Сырой обмен с моделью: байты, которые реально летят прямо сейчас —
-        # каждый чанк двигает числа. Скорость приёма: пока парсер стрима
-        # извлекает вывод модели (content/thinking/аргументы) — токены/с по
-        # измеренной плотности; если байты идут, а модельского текста ещё нет
-        # (префилл, пинги, конверты) — тот же байтовый рейт в тех же единицах,
-        # чтобы строка никогда не врала нулём при растущем «АПИ принято».
-        rate_tok_s = net_meter.model_char_rate() * dens_c
-        if rate_tok_s < 1.0:
-            rate_tok_s = net_meter.recv_rate() * dens_c
+        # каждый чанк двигает числа. Скорость приёма: устойчивая оценка
+        # model_char_rate (окно с покрытием не меньше секунды) × измеренная
+        # плотность, плюс EMA-сглаживание по тикам панели — пачки от
+        # буферизации сети не дают всплесков. Если байты идут, а модельского
+        # текста нет (префилл/пинги) — байтовый рейт в тех же единицах.
+        inst = net_meter.model_char_rate() * dens_c
+        if inst < 1.0:
+            inst = net_meter.recv_rate() * dens_c
+        prev = getattr(self, "_rx_rate", 0.0)
+        rate_tok_s = 0.7 * prev + 0.3 * inst
+        self._rx_rate = rate_tok_s
         lines.append(row("АПИ отдано:", self._fmt_tok(int(snap['sent_turn'] * dens_p))))
         lines.append(row("АПИ принято:", self._fmt_tok(int(snap['recv_turn'] * dens_c))))
         lines.append(row("АПИ отдано всего:", self._fmt_tok(int(snap['sent_total'] * dens_p))))

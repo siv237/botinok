@@ -125,22 +125,34 @@ def add_model_chars(n: int) -> None:
         _model_samples.append((now, n))
 
 
-def model_char_rate(window: float = 3.0, max_gap: float = 1.0) -> float:
-    """Символов модели в секунду за последние `window` секунд (без пауз)."""
+def model_char_rate(window: float = 3.0, min_span: float = 1.0) -> float:
+    """Символов модели в секунду — устойчивая оценка, не мгновенный всплеск.
+
+    Данные приходят пачками (буферизация сети/гейтвея): делить сумму на
+    миллисекундный промежуток между двумя сэмплами нельзя — получаются
+    десятки тысяч. Поэтому: берём сэмплы окна, при необходимости расширяем
+    его назад до покрытия min_span, и делим на span, но не меньше min_span.
+    Результат — средняя скорость доставки за последнюю секунду-три: честный
+    отклик и на реальные всплески (драфт-декод), и без деления на ноль.
+    """
     now = time.time()
     with _lock:
-        samples = [(t, n) for t, n in _model_samples if now - t <= window]
+        samples = list(_model_samples)
     if len(samples) < 2:
         return 0.0
-    total = sum(n for _, n in samples)
-    active = 0.0
-    for (t0, _), (t1, _) in zip(samples, samples[1:]):
-        gap = t1 - t0
-        if 0 < gap <= max_gap:
-            active += gap
-    if active <= 0:
+    start = len(samples)
+    while start > 0 and samples[start - 1][0] >= now - window:
+        start -= 1
+    recent = samples[start:]
+    # Расширяем назад до min_span покрытия, пока есть более старые сэмплы.
+    while recent and (recent[-1][0] - recent[0][0]) < min_span and start > 0:
+        start -= 1
+        recent = samples[start:]
+    span = recent[-1][0] - recent[0][0]
+    if span <= 0:
         return 0.0
-    return total / active
+    total = sum(n for _, n in recent)
+    return total / max(span, min_span)
 
 
 def recv_rate(window: float = 3.0, max_gap: float = 1.0) -> float:
