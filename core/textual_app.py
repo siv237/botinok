@@ -2808,14 +2808,15 @@ class BotinokTextualApp(botinok_themes.ThemedAppMixin, App):
         lines.append(row("Модель получила всего:", tokrow(snap.get('ptok_total'), prompt_live)))
         lines.append(row("Модель отдала всего:", tokrow(snap.get('ctok_total'), ctx_proj)))
         # Сырой обмен с моделью: байты, которые реально летят прямо сейчас —
-        # каждый чанк двигает числа. Скорость приёма оставляем в байтах:
-        # это поток SSE с JSON-конвертами, в токены он честно не переводится.
+        # каждый чанк двигает числа. Скорость приёма в тех же «АПИ»-токенах,
+        # что и строки выше: байты SSE-потока умножаем на ту же плотность
+        # dens_c, чтобы единицы в панели совпадали.
         rate = net_meter.recv_rate()
         lines.append(row("АПИ отдано:", self._fmt_tok(int(snap['sent_turn'] * dens_p))))
         lines.append(row("АПИ принято:", self._fmt_tok(int(snap['recv_turn'] * dens_c))))
         lines.append(row("АПИ отдано всего:", self._fmt_tok(int(snap['sent_total'] * dens_p))))
         lines.append(row("АПИ принято всего:", self._fmt_tok(int(snap['recv_total'] * dens_c))))
-        lines.append(row("Скорость приёма:", f"{int(rate)} Б/с"))
+        lines.append(row("Скорость приёма:", f"{int(rate * dens_c)} ток/с"))
         lines.append(row("Обращений:", f"{snap['req_turn']}   (всего {snap['req_total']})"))
         lines.append("")
         lines.append("[bold cyan]Заполнено памяти диалога:[/bold cyan]")
