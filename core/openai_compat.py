@@ -616,6 +616,8 @@ class OpenAIStreamResponse:
             'done_reason': finish_reason or 'stop',
             'prompt_eval_count': usage.get('prompt_tokens', 0),
             'eval_count': usage.get('completion_tokens', 0),
+            'prompt_eval_cached_count': (usage.get('prompt_tokens_details') or {}).get(
+                'cached_tokens', 0),
             'reasoning_tokens': (usage.get('completion_tokens_details') or {}).get(
                 'reasoning_tokens', 0),
             'eval_duration': 0,
@@ -745,6 +747,8 @@ def chat_once(sm, ollama_payload, timeout=300, verify_ssl=True):
         'done': True,
         'prompt_eval_count': usage.get('prompt_tokens', 0),
         'eval_count': usage.get('completion_tokens', 0),
+        'prompt_eval_cached_count': (usage.get('prompt_tokens_details') or {}).get(
+            'cached_tokens', 0),
         'reasoning_tokens': (usage.get('completion_tokens_details') or {}).get(
             'reasoning_tokens', 0),
     }
