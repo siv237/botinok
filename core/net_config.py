@@ -163,6 +163,15 @@ def normalize_no_proxy(value) -> str:
     return ",".join(i.strip() for i in items if i.strip())
 
 
+def is_socks(value: Optional[str]) -> bool:
+    """socks5/socks5h/socks4/socks4a — схемы, которые понимает httpx (socksio),
+    но не aria2c (его --all-proxy принимает только http/https/ftp)."""
+    if not value:
+        return False
+    scheme = str(value).split("://", 1)[0].strip().lower()
+    return scheme in ("socks4", "socks4a", "socks5", "socks5h")
+
+
 def proxy_host_port(value: str) -> Tuple[str, int]:
     parsed = urlparse(value if "://" in value else "http://" + value)
     return parsed.hostname or "", int(parsed.port or 0)
@@ -290,9 +299,15 @@ def requests_proxies(session_path: Optional[str] = None, override=None):
 
 
 def aria2c_args(session_path: Optional[str] = None, override=None) -> List[str]:
-    """aria2c не читает env-прокси — передаём флагами (проверено)."""
+    """aria2c не читает env-прокси — передаём флагами (проверено).
+
+    SOCKS-прокси aria2c не поддерживает (--all-proxy: http/https/ftp) —
+    для них возвращаем пусто, движок скачивания выбирает httpx.
+    """
     args: List[str] = []
     value = httpx_proxy(session_path, override)
+    if value and is_socks(value):
+        return args
     if value:
         args.append(f"--all-proxy={value}")
         nop = get_no_proxy(session_path)

@@ -247,7 +247,10 @@ def _help() -> str:
         "Прокси (не обязателен, по умолчанию сеть напрямую):\n"
         "  • задать: web action=proxy command=set proxy=\"host:port\"\n"
         "      принимается в любом виде: 17277 · host:port · host:port user pass ·\n"
-        "      scheme://user:pass@host:port · none (снять). scope=session|global.\n"
+        "      socks5://user:pass@host:port · socks5 host port · none (снять).\n"
+        "      scope=session|global. SOCKS5: httpx/requests/git ходят через него;\n"
+        "      aria2c SOCKS не умеет — загрузка идёт HTTP-клиентом, торренты через\n"
+        "      SOCKS недоступны (socks5h = резолвить домены на стороне прокси).\n"
         "  • проверить: web action=proxy command=test url=\"https://…\"\n"
         "      (TCP + реальный запрос; для aria2c и HTTP-клиента отдельно; подтверждает работоспособность)\n"
         "  • посмотреть: web action=proxy command=show · снять: command=clear\n"
@@ -811,7 +814,18 @@ def _download_file(url: str, dest: str, headers, timeout_sec: int,
     упал — автоматический повтор через httpx (у движков разная маршрутизация:
     то, что не проходит у aria2c, часто проходит у httpx, и наоборот).
     """
+    # SOCKS-прокси: aria2c его не понимает (--all-proxy только http/https/ftp) —
+    # сразу httpx (socksio). Торрентам SOCKS недоступен в принципе.
+    socks = _net is not None and _net.is_socks(_net.httpx_proxy(session_path, proxy))
+    if socks and _is_torrent(url):
+        return False, ("торренты через SOCKS-прокси недоступны: единственный "
+                       "торрент-движок (aria2c) не поддерживает SOCKS"), "aria2c"
     if _aria2c_available():
+        if socks:
+            ok2, err2 = _httpx_download(url, dest, headers, timeout_sec,
+                                        proxy=proxy, session_path=session_path,
+                                        progress_callback=progress_callback)
+            return ok2, err2, "httpx (socks)"
         ok, err = _aria2c_download(url, dest, headers, timeout_sec,
                                    proxy=proxy, session_path=session_path,
                                    progress_callback=progress_callback)
