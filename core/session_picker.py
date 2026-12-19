@@ -733,6 +733,81 @@ class _ListScreen(Screen):
             return
 
 
+class _ResumeScreen(Screen):
+    """Третий экран: как возобновлять выбранную сессию."""
+
+    CSS = """
+    _ResumeScreen { align: center middle; }
+    #theme_btn { dock: top; }
+    #pk_resume_box { width: 92%; height: auto; }
+    #pk_resume_title { width: 100%; padding: 0 0 1 0; }
+    #pk_resume { width: 100%; height: auto; border: solid $hl; }
+    """ + botinok_themes.THEME_BTN_CSS
+
+    def __init__(self, plan: dict, session_name: str, **kwargs):
+        super().__init__(**kwargs)
+        self.plan = plan
+        self.session_name = session_name
+
+    def compose(self) -> ComposeResult:
+        yield self.app.make_theme_btn()
+        with Vertical(id="pk_resume_box"):
+            yield Static(
+                botinok_themes.adapt_markup(
+                    f"[bold cyan]Продолжить сессию: {self.session_name}[/bold cyan]\n"
+                    "[dim]↑↓ — выбор · Enter — открыть · Esc — без контекста[/dim]"),
+                id="pk_resume_title",
+            )
+            yield OptionList(id="pk_resume")
+
+    def on_mount(self) -> None:
+        options = self.query_one("#pk_resume", OptionList)
+        tokens = int(self.plan.get("tokens") or 0)
+        prefill = self.plan.get("prefill_s")
+        cost = f"~{tokens} токенов"
+        if prefill:
+            cost += f", префил ≈ {prefill:g} с"
+        options.add_option(Option(
+            f"🧠 Восстановить контекст ({cost}) — диалог уйдёт модели целиком, "
+            "движок примет его из кэша", id="restore"))
+        options.add_option(Option(
+            "⚡ Без контекста (0 токенов) — краткая сводка, детали модель "
+            "поднимет из записей сессии", id="brief"))
+        options.highlighted = 0
+        options.focus()
+
+    def on_option_list_option_selected(self, event: OptionList.OptionSelected) -> None:
+        self.app.exit(event.option.id or "brief")
+
+    def on_key(self, event) -> None:
+        if getattr(event, "key", "") == "escape":
+            event.stop()
+            self.app.exit("brief")
+
+
+class _ResumeApp(botinok_themes.ThemedAppMixin, App):
+    CSS = """
+    _ResumeApp { background: $surface; }
+    """ + botinok_themes.THEME_BTN_CSS
+
+    def __init__(self, plan: dict, session_name: str, **kwargs):
+        super().__init__(**kwargs)
+        self._plan = plan
+        self._session_name = session_name
+
+    def get_default_screen(self) -> Screen:
+        return _ResumeScreen(self._plan, self._session_name)
+
+
+def pick_resume_mode(plan: dict, session_name: str) -> str:
+    """Спросить режим возобновления. Возвращает 'restore' или 'brief'."""
+    try:
+        result = _ResumeApp(plan, session_name).run()
+    except KeyboardInterrupt:
+        return "brief"
+    return result if result in ("restore", "brief") else "brief"
+
+
 class SessionPickerApp(botinok_themes.ThemedAppMixin, App):
     """Двухшаговый выбор сессии."""
 

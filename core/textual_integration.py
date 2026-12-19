@@ -696,7 +696,14 @@ def _arb_select_keep(other_msgs, segs, sys_used, budget):
     return keep
 
 
-def _prepare_messages_for_ollama(sm, session_path, messages, num_ctx, reserve_tokens=1200):
+def _prepare_messages_for_ollama(sm, session_path, messages, num_ctx,
+                                 reserve_tokens=1200, record=True):
+    """Сборка wire-сообщений (сегментный тримм + хвостовые блоки).
+
+    record=False — режим кандидата (план возобновления): никаких побочных
+    записей (артефакт тримма, performance.log, статистика сжатия), только
+    детерминированный пересчёт.
+    """
     if num_ctx <= 0:
         return messages
     # Бюджет тримма обязан лежать НИЖЕ хард-триггера (HARD_CTX_PCT·num_ctx),
@@ -725,6 +732,8 @@ def _prepare_messages_for_ollama(sm, session_path, messages, num_ctx, reserve_to
         keep = _arb_select_keep(other_msgs, segs, sys_used,
                                 max(256, int(budget * low_water)))
         try:
+            if not record:
+                raise KeyError("dry-run кандидата: без журнала")
             rate = get_model_prefill_rate()
             kept_tok = sys_used + sum(_estimate_message_tokens(other_msgs[i])
                                       for i in range(len(other_msgs)) if keep[i])
@@ -758,7 +767,7 @@ def _prepare_messages_for_ollama(sm, session_path, messages, num_ctx, reserve_to
             trimmed.append(_m)
         _oi += 1
     artifact_path = ""
-    if dropped:
+    if dropped and record:
         _compression_stats["tokens"] += _estimate_messages_tokens(dropped)
         _compression_stats["trims"] += 1
         artifact_name = f"context_trim_{int(time.time())}.json"
@@ -800,6 +809,32 @@ def _prepare_messages_for_ollama(sm, session_path, messages, num_ctx, reserve_to
         }
         trimmed = trimmed + [notice]
     return trimmed
+
+
+def build_tools_list(tm, session_path, model):
+    """Список tools для payload'а запроса. None — модель без инструментов.
+
+    Одна точка сборки: её же использует план возобновления (resume_modes),
+    чтобы кандидат соврал о кэше не больше, чем реальный запрос.
+    """
+    if model in MODELS_NO_TOOLS:
+        return None
+    if tool_dispatch.dispatcher_enabled():
+        # Диспетчер: tools-поле статично навсегда — включение
+        # инструментов не трогает голову промпта (prompt-cache).
+        return tool_dispatch.build_tools_payload(tm, session_path)
+    tools = tm.get_tool_definitions()
+    try:
+        from tools.tools_catalog import enabled_tools
+        _allowed = enabled_tools(session_path)
+    except Exception:
+        _allowed = None
+    if _allowed is not None:
+        return [
+            t for t in (tools.values() if isinstance(tools, dict) else (tools or []))
+            if ((t or {}).get("function") or {}).get("name") in _allowed
+        ]
+    return list(tools.values()) if isinstance(tools, dict) else (tools or [])
 
 
 def _is_empty_completion(full_response, full_thinking, tool_calls) -> bool:
@@ -1966,24 +2001,7 @@ def ask_ollama_textual(
                           compress_resets=_cs["resets"],
                           compress_manual=_cs.get("manual", 0))
 
-            if tool_dispatch.dispatcher_enabled():
-                # Диспетчер: tools-поле статично навсегда — включение
-                # инструментов не трогает голову промпта (prompt-cache).
-                tools_list = tool_dispatch.build_tools_payload(tm, session_path)
-            else:
-                tools = tm.get_tool_definitions()
-                try:
-                    from tools.tools_catalog import enabled_tools
-                    _allowed = enabled_tools(session_path)
-                except Exception:
-                    _allowed = None
-                if _allowed is not None:
-                    tools_list = [
-                        t for t in (tools.values() if isinstance(tools, dict) else (tools or []))
-                        if ((t or {}).get("function") or {}).get("name") in _allowed
-                    ]
-                else:
-                    tools_list = list(tools.values()) if isinstance(tools, dict) else (tools or [])
+            tools_list = build_tools_list(tm, session_path, current_model)
 
             payload = {
                 "model": current_model,
@@ -2007,6 +2025,15 @@ def ask_ollama_textual(
                         json.dump(payload, _pf, ensure_ascii=False)
                 except Exception:
                     pass
+
+            # Метка непрерывности: хеши блоков + накопительная сумма wire,
+            # который уходит на сервер. По ней план возобновления решает,
+            # примет ли движок восстановленный контекст в кэш (wire_ledger).
+            try:
+                from core import wire_ledger
+                wire_ledger.record_request(session_path, payload)
+            except Exception:
+                pass
 
             _update_stats(status="Generating...")
 

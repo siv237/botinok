@@ -1234,14 +1234,17 @@ def ask_ollama_stealth(model, messages, session_path, step_num, num_ctx=8192, re
             _tb.print_exc()
         return messages
 
-def _choose_or_resume_session(sm: SessionManager, stealth_mode: bool, default_suffix: str) -> tuple[str | None, str]:
+def _choose_or_resume_session(sm: SessionManager, stealth_mode: bool, default_suffix: str,
+                              model: str = "", num_ctx: int = 0) -> tuple[str | None, str, str]:
     """Выбор сессии при старте.
 
     Returns:
-      (session_path, resume_last_answer) или (None, "") при отмене
+      (session_path, resume_last_answer, resume_mode) или (None, "", "") при
+      отмене. resume_mode: "restore" — восстановить контекст (переслать
+      снапшот, движок примет его из кэша), "brief" — без контекста (сводка).
     """
     if stealth_mode or (not sys.stdin.isatty()):
-        return sm.create_session(default_suffix), ""
+        return sm.create_session(default_suffix), "", "brief"
 
     # Пустые сессии от прошлых запусков («начал и вышел») прибираем молча;
     # свежие (<10 мин) не трогаем — в них может жить другой экземпляр.
@@ -1249,7 +1252,7 @@ def _choose_or_resume_session(sm: SessionManager, stealth_mode: bool, default_su
 
     sessions = sm.list_sessions()
     if not sessions:
-        return sm.create_session(default_suffix), ""
+        return sm.create_session(default_suffix), "", "brief"
 
     latest = sessions[0]
     latest_name = latest.get("name") or "(unknown)"
@@ -1279,17 +1282,50 @@ def _choose_or_resume_session(sm: SessionManager, stealth_mode: bool, default_su
         return None, ""
 
     if action == "cancel":
-        return None, ""
+        return None, "", ""
     if action == "new":
-        return sm.create_session(default_suffix), ""
+        return sm.create_session(default_suffix), "", "brief"
     if action == "latest":
         chosen_path = latest.get("path") or ""
 
     if chosen_path and os.path.isdir(chosen_path):
         sm.ensure_session_structure(chosen_path)
-        return chosen_path, sm.load_last_assistant_answer(chosen_path)
+        resume_last_answer = sm.load_last_assistant_answer(chosen_path)
+        resume_mode = _plan_resume_mode(sm, chosen_path, model, num_ctx)
+        return chosen_path, resume_last_answer, resume_mode
 
-    return sm.create_session(default_suffix), ""
+    return sm.create_session(default_suffix), "", "brief"
+
+
+def _plan_resume_mode(sm: SessionManager, session_path: str,
+                      model: str, num_ctx: int) -> str:
+    """Режим возобновления: «восстановить контекст» или «без контекста».
+
+    Вариант восстановления предлагается только при метке непрерывности
+    (точный снапшот + накопительная контрольная сумма wire). Конфиг
+    [Sessions] ResumeMode = auto|restore|brief перебивает меню.
+    """
+    cfg = "auto"
+    try:
+        cfg = (sm.config.get('Sessions', 'ResumeMode', fallback='auto')
+               or 'auto').strip().lower()
+    except Exception:
+        pass
+    if cfg not in ("auto", "restore", "brief"):
+        cfg = "auto"
+    if cfg == "brief":
+        return "brief"
+    try:
+        from core.resume_modes import plan_resume
+        plan = plan_resume(sm, session_path, model=model, num_ctx=num_ctx)
+    except Exception:
+        return "brief"
+    if not plan["can_restore"]:
+        return "brief"
+    if cfg == "restore":
+        return "restore"
+    from core.session_picker import pick_resume_mode
+    return pick_resume_mode(plan, os.path.basename(session_path))
 
 def run_proofreader_turn(model, session_path, num_ctx, developer_messages):
     """Выполняет один ход корректора (headless, без UI)."""
@@ -1503,7 +1539,8 @@ def main():
             os.environ["BOTINOK_DEBUG"] = "1"
 
         session_suffix = "visual_run"
-        session_path, resume_last_answer = _choose_or_resume_session(sm, False, session_suffix)
+        session_path, resume_last_answer, resume_mode = _choose_or_resume_session(
+            sm, False, session_suffix, args.model, args.ctx)
         if not session_path:
             out("[yellow]Сессия не выбрана. Выход.[/yellow]")
             return
@@ -1555,21 +1592,32 @@ def main():
                 resume_session_msg = sm.load_prompt(session_path, "resume_context",
                                                     RESUME_LAST_ANSWER=resume_last_answer)
 
-        messages = [
-            {"role": "system", "content": session_location_msg},
-            {"role": "system", "content": session_files_msg},
-            {"role": "system", "content": tool_policy_msg},
-            {"role": "system", "content": dangerous_mode_msg},
-        ]
+        if resume_mode == "restore":
+            # Точное восстановление: пересылаем канонический снапшот как есть
+            # (голова промпта обязана совпасть с отправленной до рестарта —
+            # иначе движок не примет историю из кэша). Сводка дописывается в
+            # хвост ролью user: system-реплики адаптер склеивает в голову, и
+            # свежая сводка в голове сдвинула бы весь префикс.
+            rest = sm.restore_session(session_path)
+            messages = rest["messages"]
+            if resume_session_msg:
+                messages.append({"role": "user", "content": resume_session_msg})
+        else:
+            messages = [
+                {"role": "system", "content": session_location_msg},
+                {"role": "system", "content": session_files_msg},
+                {"role": "system", "content": tool_policy_msg},
+                {"role": "system", "content": dangerous_mode_msg},
+            ]
 
-        if broken_tools_msg:
-            messages.append({"role": "system", "content": broken_tools_msg})
+            if broken_tools_msg:
+                messages.append({"role": "system", "content": broken_tools_msg})
 
-        if tool_dispatch.dispatcher_enabled():
-            messages.append({"role": "system", "content": tool_dispatch.DISPATCHER_NOTE})
+            if tool_dispatch.dispatcher_enabled():
+                messages.append({"role": "system", "content": tool_dispatch.DISPATCHER_NOTE})
 
-        if resume_session_msg:
-            messages.append({"role": "system", "content": resume_session_msg})
+            if resume_session_msg:
+                messages.append({"role": "system", "content": resume_session_msg})
 
         try:
             ask_ollama_textual(
@@ -1581,7 +1629,10 @@ def main():
                 version=_BOTINOK_VERSION,
                 proofread=args.proofread,
                 proofreader_fn=run_proofreader_turn,
-                resume_session=bool(resume_last_answer),
+                # При восстановлении памятку инструментов НЕ стрипим: в
+                # снапшоте лежит полная, дедупликат сверится только с ней.
+                resume_session=(bool(resume_last_answer)
+                                and resume_mode != "restore"),
             )
         finally:
             # Страховка: если TUI завершился аварийно и не погасил mouse-tracking,
