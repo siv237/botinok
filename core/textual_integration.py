@@ -3036,26 +3036,43 @@ def ask_ollama_textual(
             user_text = ""
             continue
 
-        session_ctx_est = _estimate_messages_tokens(messages)
-        _refresh_vram()
-        _update_stats(session_ctx=session_ctx_est, status="Ready")
-        _flush_thinking_buf()
-        _flush_stream_buf()
-
-        final_stats = {
-            "total_tokens": thinking_tokens + response_tokens + tool_tokens + streaming_tool_tokens,
-            "thinking_tokens": thinking_tokens,
-            "response_tokens": response_tokens,
-            "tps": tps_val,
-            "ttft": ttft_val,
-            "duration": time.time() - start_time,
-        }
-        sm.log_step(session_path, f"step_textual_{int(time.time())}_{uuid.uuid4().hex[:6]}",
-                    {}, {"response": full_response, "thinking": full_thinking}, metrics)
-
         # Канонический снапшот входного массива сообщений — источник для
         # точного восстановления сессии (см. SessionManager.load_messages_snapshot).
+        # ПЕРВЫМ делом и в собственной защите: потеря снапшота из-за любой
+        # поломки ниже лишает сессию режима «восстановить контекст» (регресс
+        # 2026-12-20: поток хода умирал до log_step, messages.json не писался).
         sm.save_messages_snapshot(session_path, messages, model=model, num_ctx=num_ctx)
+        try:
+            session_ctx_est = _estimate_messages_tokens(messages)
+            _refresh_vram()
+            _update_stats(session_ctx=session_ctx_est, status="Ready")
+            _flush_thinking_buf()
+            _flush_stream_buf()
+
+            final_stats = {
+                "total_tokens": thinking_tokens + response_tokens + tool_tokens + streaming_tool_tokens,
+                "thinking_tokens": thinking_tokens,
+                "response_tokens": response_tokens,
+                "tps": tps_val,
+                "ttft": ttft_val,
+                "duration": time.time() - start_time,
+            }
+            sm.log_step(session_path, f"step_textual_{int(time.time())}_{uuid.uuid4().hex[:6]}",
+                        {}, {"response": full_response, "thinking": full_thinking}, metrics)
+        except Exception:
+            # Смерть потока в финале хода была невидимой (stderr съеден TUI) —
+            # пишем трейсбек в журнал сессии.
+            try:
+                import traceback
+                with open(os.path.join(session_path, "session_raw.log"), "a",
+                          encoding="utf-8") as _tf:
+                    _tf.write(json.dumps({
+                        "timestamp": time.strftime("%Y-%m-%dT%H:%M:%S"),
+                        "type": "turn_finalize_error",
+                        "traceback": traceback.format_exc(),
+                    }, ensure_ascii=False) + "\n")
+            except Exception:
+                pass
 
         stream_active.clear()
         _call_from_thread(app.flush_tool_buffer)
