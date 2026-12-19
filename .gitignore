@@ -54,3 +54,4 @@ reasoning_cache.json
 .windsurf/
 .browser_profile/
 .tmp
+.deps.sha256

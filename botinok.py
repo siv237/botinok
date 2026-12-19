@@ -3,6 +3,7 @@ import sys
 import time
 import json
 import shutil
+import hashlib
 import signal
 import warnings
 import requests
@@ -365,18 +366,54 @@ def _refresh_launcher(script_dir: str) -> str:
         return f"Не удалось обновить лаунчер: {e}"
 
 
+_DEPS_STAMP = ".deps.sha256"
+
+
+def _requirements_fingerprint(script_dir: str) -> str:
+    path = os.path.join(script_dir, "requirements.txt")
+    try:
+        with open(path, "rb") as f:
+            return hashlib.sha256(f.read()).hexdigest()
+    except OSError:
+        return ""
+
+
+def _ensure_requirements_installed(script_dir: str):
+    """Ставит requirements, если их отпечаток не совпадает со штампом.
+
+    Возвращает (ok, сообщение). Штамп пишется только после успешного pip,
+    поэтому упавшая установка повторяется при следующем --update.
+    """
+    fp = _requirements_fingerprint(script_dir)
+    if not fp:
+        return True, ""
+    stamp_path = os.path.join(script_dir, _DEPS_STAMP)
+    try:
+        with open(stamp_path, encoding="utf-8") as f:
+            if f.read().strip() == fp:
+                return True, ""
+    except OSError:
+        pass
+    pip_result = subprocess.run(
+        [sys.executable, "-m", "pip", "install", "-r", "requirements.txt"],
+        capture_output=True, text=True, cwd=script_dir, timeout=600
+    )
+    if pip_result.returncode != 0:
+        return False, ("Не удалось обновить зависимости:\n"
+                       + (pip_result.stderr or pip_result.stdout)[-800:])
+    try:
+        with open(stamp_path, "w", encoding="utf-8") as f:
+            f.write(fp + "\n")
+    except OSError:
+        pass
+    return True, "Зависимости обновлены:\n" + pip_result.stdout[-800:]
+
+
 def _perform_update():
     """Выполняет git pull для обновления и при необходимости обновляет зависимости Python."""
     script_dir = os.path.dirname(os.path.abspath(__file__))
     
     try:
-        # Запоминаем текущий хэш перед pull
-        old_hash_result = subprocess.run(
-            ['git', 'rev-parse', 'HEAD'],
-            capture_output=True, text=True, cwd=script_dir, timeout=5
-        )
-        old_hash = old_hash_result.stdout.strip() if old_hash_result.returncode == 0 else None
-        
         # Определяем текущую ветку
         branch_result = subprocess.run(
             ['git', 'branch', '--show-current'],
@@ -396,26 +433,15 @@ def _perform_update():
         # Обновляем .version, иначе баннер останется на версии установки.
         _write_version_file(script_dir)
         
-        # Проверяем, изменился ли requirements.txt
-        if old_hash:
-            diff_result = subprocess.run(
-                ['git', 'diff', '--name-only', old_hash, 'HEAD'],
-                capture_output=True, text=True, cwd=script_dir, timeout=5
-            )
-            if diff_result.returncode == 0:
-                changed_files = diff_result.stdout.strip().split('\n')
-                if 'requirements.txt' in changed_files:
-                    # Обнаружено изменение requirements.txt - запускаем установку
-                    pip_result = subprocess.run(
-                        [sys.executable, '-m', 'pip', 'install', '-r', 'requirements.txt'],
-                        capture_output=True, text=True, cwd=script_dir, timeout=120
-                    )
-                    pip_output = pip_result.stdout if pip_result.returncode == 0 else pip_result.stderr
-                    return True, (f"{pull_result.stdout}\n[Обнаружено изменение requirements.txt]"
-                                  f"\nОбновление зависимостей:\n{pip_output}{_system_deps_warning()}"
-                                  f"\n{_ensure_system_deps()}")
-        
-        return True, pull_result.stdout + _system_deps_warning() + "\n" + _ensure_system_deps()
+        # Зависимости сверяются по отпечатку requirements.txt, а не по диффу
+        # pull'а: если репозиторий обновили вне этого обновлятора (или pip
+        # упал в прошлый раз), пакеты всё равно доустановятся (регресс
+        # 2026-12-19: socksio не поставился, т.к. pull сделал не обновлятор).
+        ok_deps, deps_msg = _ensure_requirements_installed(script_dir)
+        if not ok_deps:
+            return True, pull_result.stdout + "\n" + deps_msg
+        return True, (pull_result.stdout + ("\n" + deps_msg if deps_msg else "")
+                      + _system_deps_warning() + "\n" + _ensure_system_deps())
     except Exception as e:
         return False, str(e)
 
