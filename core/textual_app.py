@@ -2808,15 +2808,28 @@ class BotinokTextualApp(botinok_themes.ThemedAppMixin, App):
         lines.append(row("Модель получила всего:", tokrow(snap.get('ptok_total'), prompt_live)))
         lines.append(row("Модель отдала всего:", tokrow(snap.get('ctok_total'), ctx_proj)))
         # Сырой обмен с моделью: байты, которые реально летят прямо сейчас —
-        # каждый чанк двигает числа. Скорость приёма в тех же «АПИ»-токенах,
-        # что и строки выше: байты SSE-потока умножаем на ту же плотность
-        # dens_c, чтобы единицы в панели совпадали.
-        rate = net_meter.recv_rate()
+        # каждый чанк двигает числа. Скорость приёма — по ПРИНЯТЫМ ТОКЕНАМ
+        # ответа (дельта живой оценки completion между тиками, EMA), а не по
+        # байтам: SSE-конверты надувают байтовый рейт в разы.
+        rx_now = snap.get('ctok_turn', 0) + ctx_proj
+        _t_now = time.monotonic()
+        _prev = getattr(self, "_rx_sample", None)
+        rate_tok_s = getattr(self, "_rx_rate", 0.0)
+        if req_inflight:
+            if _prev is not None and _t_now > _prev[0]:
+                inst = max(0.0, (rx_now - _prev[1]) / (_t_now - _prev[0]))
+                rate_tok_s = 0.8 * rate_tok_s + 0.2 * inst
+            self._rx_sample = (_t_now, rx_now)
+        else:
+            self._rx_sample = None
+            rate_tok_s = 0.0
+            self._rx_rate = 0.0
+        self._rx_rate = rate_tok_s
         lines.append(row("АПИ отдано:", self._fmt_tok(int(snap['sent_turn'] * dens_p))))
         lines.append(row("АПИ принято:", self._fmt_tok(int(snap['recv_turn'] * dens_c))))
         lines.append(row("АПИ отдано всего:", self._fmt_tok(int(snap['sent_total'] * dens_p))))
         lines.append(row("АПИ принято всего:", self._fmt_tok(int(snap['recv_total'] * dens_c))))
-        lines.append(row("Скорость приёма:", f"{int(rate * dens_c)} ток/с"))
+        lines.append(row("Скорость приёма:", f"{int(rate_tok_s)} ток/с"))
         lines.append(row("Обращений:", f"{snap['req_turn']}   (всего {snap['req_total']})"))
         lines.append("")
         lines.append("[bold cyan]Заполнено памяти диалога:[/bold cyan]")
