@@ -1,14 +1,16 @@
 #!/usr/bin/env python3
 """Режимы возобновления сессии: «восстановить контекст» vs «без контекста».
 
-plan_resume решает, можно ли предложить «восстановить контекст»: нужен точный
-снапшот messages.json (не stale) и метка непрерывности wire, чья накопительная
-контрольная сумма подтверждает: отправляемый кандидат — строгое расширение
-последнего wire, значит движок примет его из кэша.
+Восстановление НЕ all-or-nothing: wire — цепочка блоков с хешами, движок сам
+берёт наибольший общий префикс. plan_resume предлагает восстановление всегда,
+когда есть сообщения, с честной ценой (reuse из кэша / дозаполнение). Отказ
+только при отсутствии данных. Хвост прерванного хода доклеивается из
+context.json.
 
 Запуск: venv/bin/python -m pytest tests/test_resume_modes.py -q
 """
 
+import json
 import os
 import sys
 import time
@@ -38,6 +40,7 @@ def _record(sm, session, msgs=None, model="m1", num_ctx=8192):
     pl = {"model": model, "messages": msgs if msgs is not None else MSGS,
           "stream": True, "options": {"num_ctx": num_ctx}}
     wire_ledger.record_request(session, pl)
+    return pl
 
 
 def _plan(sm, session, model="m1", num_ctx=8192):
@@ -46,57 +49,103 @@ def _plan(sm, session, model="m1", num_ctx=8192):
                        tools_provider=lambda: [])
 
 
-def test_no_snapshot_offers_brief_only(tmp_path):
+def test_no_data_offers_brief_only(tmp_path):
     os.environ["BOTINOK_SESSIONS_DIR"] = str(tmp_path)
     from core.session_manager import SessionManager
     sm = SessionManager()
-    session = sm.create_session("без-снапшота")
+    session = sm.create_session("без-данных")
     plan = _plan(sm, session)
     assert plan["can_restore"] is False
-    assert "снапшот" in plan["reason"].lower()
+    assert "сообщен" in plan["reason"].lower()
 
 
-def test_snapshot_without_ledger_not_restorable(tmp_path):
+def test_no_ledger_restorable_with_zero_reuse(tmp_path):
+    """Нет метки — восстанавливать всё равно можно, просто reuse=0 (полный
+    префил): движок принимает что сможет, all-or-nothing — бред."""
     sm, session = _setup(tmp_path)
     plan = _plan(sm, session)
-    assert plan["can_restore"] is False
-    assert "метк" in plan["reason"].lower()
+    assert plan["can_restore"] is True, plan["reason"]
+    assert plan["reuse_tokens"] == 0
+    assert plan["tokens"] > 0
+    assert "метк" in plan["note"].lower()
 
 
-def test_snapshot_with_matching_ledger_restorable(tmp_path):
+def test_matching_ledger_full_reuse(tmp_path):
     sm, session = _setup(tmp_path)
     _record(sm, session)
     plan = _plan(sm, session)
     assert plan["can_restore"] is True, plan["reason"]
-    assert plan["tokens"] > 0
-    assert plan["messages"]
+    assert plan["shared_blocks"] == plan["recorded_blocks"]
+    assert plan["reuse_tokens"] == plan["tokens"], \
+        "полное совпадение метки должно давать reuse == tokens"
+    assert plan["prefill_s"] in (None, 0) or plan["prefill_s"] == 0
 
 
-def test_model_mismatch_not_restorable(tmp_path):
+def test_model_mismatch_restorable_but_no_reuse(tmp_path):
     sm, session = _setup(tmp_path)
     _record(sm, session)
     plan = _plan(sm, session, model="другая-модель")
-    assert plan["can_restore"] is False
-    assert "модел" in plan["reason"].lower()
+    assert plan["can_restore"] is True, "смена модели — не отказ, а reuse=0"
+    assert plan["reuse_tokens"] == 0
+    assert "модел" in plan["note"].lower()
 
 
-def test_stale_snapshot_not_restorable(tmp_path):
+def test_stale_tail_spliced_and_restorable(tmp_path):
+    """Прерванный ход: снапшот отстаёт от context.json — хвост доклеивается,
+    восстановление предлагается."""
     sm, session = _setup(tmp_path)
     _record(sm, session)
     time.sleep(1.1)
     sm.update_context(session, "assistant", "прерванный ход не в снапшоте")
     plan = _plan(sm, session)
-    assert plan["can_restore"] is False
-    assert "прерван" in plan["reason"].lower()
+    assert plan["can_restore"] is True, plan["reason"]
+    assert "доклеен" in plan["note"]
+    assert any("прерванный ход" in str(m.get("content") or "")
+               for m in plan["messages"]), "хвост не попал в сообщения"
+    # метка соответствует снапшоту без хвоста — кандидат с хвостом всё равно
+    # строгое расширение: reuse = весь записанный префикс
+    assert plan["reuse_tokens"] > 0
 
 
-def test_mutated_head_not_restorable(tmp_path):
-    """Снапшот цел, но кандидат не совпадает с меткой (голова изменилась)."""
+def test_mutated_head_restorable_with_zero_reuse(tmp_path):
+    """Голова кандидата не совпала с меткой — не отказ: reuse=0, полный префил."""
     sm, session = _setup(tmp_path)
     _record(sm, session, msgs=[{"role": "system", "content": "ДРУГАЯ голова"}]
             + MSGS[1:])
     plan = _plan(sm, session)
-    assert plan["can_restore"] is False
+    assert plan["can_restore"] is True
+    assert plan["reuse_tokens"] == 0
+    assert "разошёлся" in plan["note"]
+
+
+def test_trimmed_session_candidate_matches_battle_wire(tmp_path):
+    """Тримнутая сессия: кандидат обязан считаться с wire_state — иначе
+    «восстановить контекст» не предложили бы никогда (провед-кандидат режется
+    глубже боевого провода, префикс расходится на нулевом блоке)."""
+    os.environ["BOTINOK_SESSIONS_DIR"] = str(tmp_path)
+    from core.session_manager import SessionManager
+    sm = SessionManager()
+    session = sm.create_session("trimmed")
+    msgs = [{"role": "system", "content": "системник"}]
+    for i in range(20):
+        msgs.append({"role": "user", "content": f"ход {i} " + "а" * 4000})
+        msgs.append({"role": "assistant", "content": f"отв {i} " + "б" * 4000})
+    sm.save_messages_snapshot(session, msgs, model="m1", num_ctx=8000)
+    # прод-подобие: есть реестр забытого → хвостовой блок стабилен с обеих сторон
+    with open(os.path.join(session, "forgotten_index.json"), "w",
+              encoding="utf-8") as f:
+        json.dump([{"k": "w1:1", "l": ["окно 1 · file_system · turn_id=t1"]}], f)
+    # боевой запрос: тримм пишет wire_state; метка — по фактическому проводу
+    from core.textual_integration import _prepare_messages_for_ollama
+    prepared = _prepare_messages_for_ollama(sm, session, msgs, num_ctx=8000)
+    _record(sm, session, msgs=prepared, num_ctx=8000)
+    plan = _plan(sm, session, num_ctx=8000)
+    assert plan["can_restore"] is True, plan["reason"]
+    # Эфемерный хвост (notice/FORGOTTEN-блок) живёт только в раунде тримма;
+    # кандидат — следующий запрос — обязан совпасть со всем остальным.
+    assert plan["shared_blocks"] >= plan["recorded_blocks"] - 1, \
+        f"кандидат не совпал с боевым проводом: {plan['note']}"
+    assert plan["reuse_tokens"] >= plan["tokens"] * 0.9
 
 
 if __name__ == "__main__":

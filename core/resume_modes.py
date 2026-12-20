@@ -1,15 +1,47 @@
 """План возобновления сессии: «восстановить контекст» или «без контекста».
 
-«Восстановить контекст» можно предлагать только когда пересобранный из
-снапшота wire — строгое расширение последнего отправленного (метка
-непрерывности core.wire_ledger): тогда движок примет историю из кэша. Иначе
-остается «без контекста» — краткая сводка, модель поднимает детали из
-записей сессии.
+Wire — цепочка блоков с хешами (core.wire_ledger). Движок с префикс-кэшем
+сам принимает наибольший общий префикс, поэтому восстановление НЕ
+all-or-nothing: пересобранный wire сверяется с меткой, и предлагается
+всегда, когда есть сообщения — с честной ценой (что движок возьмёт из
+кэша, что придётся дозаполнить). Отказ только при отсутствии данных.
+Хвост прерванного хода (снапшот отстал от context.json) доклеивается из
+context.json — он супсет снапшота.
 """
 
 from __future__ import annotations
 
 from core import wire_ledger
+
+
+def merged_messages(sm, session_path):
+    """Сообщения для восстановления: снапшот + хвост прерванного хода.
+
+    messages.json пишется в конце хода; context.json дописывается в реальном
+    времени и при прерывании уходит вперёд. Хвост (записи новее saved_at)
+    реконструируется из context.json и доклеивается к снапшоту.
+    Возвращает (messages, note).
+    """
+    rest = sm.restore_session(session_path)
+    if rest.get("source") == "messages.json" and rest.get("exact"):
+        messages = list(rest.get("messages") or [])
+        if rest.get("stale"):
+            saved_at = str(rest.get("saved_at") or "")
+            hist = sm._read_history_soft(session_path) or []
+            tail_src = [h for h in hist
+                        if str(h.get("timestamp") or "") > saved_at]
+            if tail_src:
+                try:
+                    tail = sm.reconstruct_messages(
+                        tail_src, tools_log=sm.load_tools_log(session_path))
+                except Exception:
+                    tail = []
+                if tail:
+                    messages += tail
+                    return messages, (f"хвост прерванного хода доклеен "
+                                      f"из context.json ({len(tail)} реплик)")
+        return messages, ""
+    return list(sm.load_context_messages(session_path) or []), ""
 
 
 def candidate_payload(sm, session_path, messages, model, num_ctx, tools=None):
@@ -26,24 +58,20 @@ def candidate_payload(sm, session_path, messages, model, num_ctx, tools=None):
 
 
 def plan_resume(sm, session_path, model, num_ctx, tools_provider=None):
-    """Можно ли предложить «восстановить контекст» и сколько это будет стоить.
+    """Стоимость «восстановить контекст» для выбранной сессии.
 
-    Возвращает {can_restore, reason, tokens, prefill_s, messages}.
+    Возвращает {can_restore, reason, tokens, reuse_tokens, prefill_s,
+    shared_blocks, recorded_blocks, messages, note}.
+    can_restore=False — только когда восстанавливать нечего.
     """
     out = {"can_restore": False, "reason": "", "tokens": 0,
-           "prefill_s": None, "messages": []}
-    rest = sm.restore_session(session_path)
-    if rest.get("source") != "messages.json" or not rest.get("exact"):
-        out["reason"] = "нет точного снапшота messages.json"
-        return out
-    if rest.get("stale"):
-        out["reason"] = ("прерванный ход не попал в снапшот "
-                         "(context.json ушёл вперёд)")
-        return out
-    messages = rest.get("messages") or []
+           "prefill_s": None, "messages": [], "shared_blocks": 0,
+           "recorded_blocks": 0, "reuse_tokens": 0, "note": ""}
+    messages, note = merged_messages(sm, session_path)
     if not messages:
-        out["reason"] = "пустой снапшот сообщений"
+        out["reason"] = "нет сообщений для восстановления"
         return out
+    out["note"] = note
     if tools_provider is None:
         def tools_provider():
             from core.textual_integration import build_tools_list
@@ -55,17 +83,44 @@ def plan_resume(sm, session_path, model, num_ctx, tools_provider=None):
         tools = []
     pl = candidate_payload(sm, session_path, messages, model, num_ctx, tools)
     chk = wire_ledger.check_continuity(session_path, pl)
-    if not chk["ok"]:
-        out["reason"] = chk["reason"]
-        return out
+    out["shared_blocks"] = int(chk.get("shared") or 0)
+    out["recorded_blocks"] = int(chk.get("recorded_len") or 0)
+    if chk.get("reason"):
+        out["note"] = (out["note"] + "; " if out["note"] else "") + chk["reason"]
+
     from core.textual_integration import (_estimate_messages_tokens,
+                                          _estimate_message_tokens,
                                           get_model_prefill_rate)
-    out["tokens"] = _estimate_messages_tokens(pl["messages"])
+    prepared = pl["messages"]
+    out["tokens"] = _estimate_messages_tokens(prepared)
+
+    # Оценка переиспользования: блоки метки = [S:][T:] + по хешу на каждое
+    # не-system сообщение кандидата. Смена модели или num_ctx обнуляет кэш
+    # движка — reuse не считается.
+    rec = wire_ledger.last_record(session_path)
+    reuse_tok = 0
+    if rec and str(rec.get("model") or "") == str(model or ""):
+        cand_ctx = (pl.get("options") or {}).get("num_ctx")
+        ctx_ok = rec.get("num_ctx") is None or cand_ctx is None \
+            or int(rec["num_ctx"]) == int(cand_ctx)
+        if ctx_ok:
+            hdr = (1 if any(m.get("role") == "system" for m in prepared) else 0) \
+                + (1 if tools else 0)
+            ns = [m for m in prepared if m.get("role") != "system"]
+            matched = out["shared_blocks"] - hdr
+            if matched >= 0:
+                reuse_tok = sum(_estimate_message_tokens(m) for m in ns[:matched])
+                if hdr:
+                    reuse_tok += sum(_estimate_message_tokens(m)
+                                     for m in prepared
+                                     if m.get("role") == "system")
+    out["reuse_tokens"] = int(reuse_tok)
+    refill = max(0, out["tokens"] - reuse_tok)
     try:
         rate = get_model_prefill_rate(model)
     except Exception:
         rate = None
-    out["prefill_s"] = round(out["tokens"] / rate, 1) if rate else None
+    out["prefill_s"] = round(refill / rate, 1) if rate else None
     out["can_restore"] = True
     out["messages"] = messages
     return out

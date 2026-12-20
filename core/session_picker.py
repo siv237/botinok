@@ -763,13 +763,19 @@ class _ResumeScreen(Screen):
     def on_mount(self) -> None:
         options = self.query_one("#pk_resume", OptionList)
         tokens = int(self.plan.get("tokens") or 0)
+        reuse = int(self.plan.get("reuse_tokens") or 0)
         prefill = self.plan.get("prefill_s")
-        cost = f"~{tokens} токенов"
-        if prefill:
-            cost += f", префил ≈ {prefill:g} с"
+        refill = max(0, tokens - reuse)
+        parts = [f"~{tokens} ток."]
+        if reuse:
+            parts.append(f"из кэша ~{reuse}")
+        if refill:
+            parts.append(f"префил ≈ {prefill:g} с" if prefill
+                         else f"дозаполнить ~{refill}")
         options.add_option(Option(
-            f"🧠 Восстановить контекст ({cost}) — диалог уйдёт модели целиком, "
-            "движок примет его из кэша", id="restore"))
+            f"🧠 Восстановить контекст ({', '.join(parts)}) — диалог уйдёт "
+            "модели целиком; общее движок возьмёт из кэша, остальное "
+            "пересчитает", id="restore"))
         options.add_option(Option(
             "⚡ Без контекста (0 токенов) — краткая сводка, детали модель "
             "поднимет из записей сессии", id="brief"))

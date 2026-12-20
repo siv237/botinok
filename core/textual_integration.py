@@ -755,7 +755,7 @@ def _prepare_messages_for_ollama(sm, session_path, messages, num_ctx,
     только когда набор вырезанного реально изменился.
 
     record=False — режим кандидата (план возобновления): никаких побочных
-    записей, детерминированный пересчёт от всей истории.
+    записей; wire_state читается — кандидат обязан совпасть с боевым проводом.
     """
     if num_ctx <= 0:
         return messages
@@ -766,7 +766,9 @@ def _prepare_messages_for_ollama(sm, session_path, messages, num_ctx,
     system_msgs = [m for m in messages if m.get("role") == "system"]
     other_msgs = [m for m in messages if m.get("role") != "system"]
     sys_used = sum(_estimate_message_tokens(m) for m in system_msgs)
-    start = _load_wire_start(session_path, other_msgs) if record else 0
+    # wire_state читаем и в candidate-режиме: кандидат обязан совпасть с
+    # боевым проводом (иначе plan_resume сверяет не то, что реально уходило).
+    start = _load_wire_start(session_path, other_msgs)
     elig = other_msgs[start:]
     segs = _segment_indices(elig)
     keep = _arb_select_keep(elig, segs, sys_used, budget)
@@ -816,6 +818,18 @@ def _prepare_messages_for_ollama(sm, session_path, messages, num_ctx,
         first_kept = next((i for i, k in enumerate(keep) if k), None)
         if first_kept is not None:
             _save_wire_state(session_path, elig[first_kept])
+    elif dropped and not record and not artifact_path:
+        # Кандидат (план возобновления) обязан совпасть с боевым провод
+        # байт-в-байт, включая путь артефакта в notice — берём последний
+        # записанный с диска.
+        try:
+            adir = os.path.join(session_path, "artifacts")
+            names = sorted(n for n in os.listdir(adir)
+                           if n.startswith("context_trim_") and n.endswith(".json"))
+            if names:
+                artifact_path = os.path.join(adir, names[-1])
+        except OSError:
+            pass
     # Порядок сообщений сохраняется: system-реплики остаются на своих местах.
     # Hoist system в голову ломал prompt-cache сервера — любая новая памятка,
     # добавленная по ходу (журнал, notice, checkpoint), влезала в середину
