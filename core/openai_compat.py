@@ -46,7 +46,7 @@ def _chat_probe_status(path, api_key, model, verify=True, timeout=15):
         return None
 
 
-def classify_chat_models(backend, url, api_key, entries, verify=True):
+def classify_chat_models(backend, url, api_key, entries, verify=True, progress=None):
     """Определяет совместимость моделей с ботинком (чат-LLM) по ФАКТИЧЕСКОМУ
     типу, а не по именам:
 
@@ -56,6 +56,8 @@ def classify_chat_models(backend, url, api_key, entries, verify=True):
       и эмбеддингам), поэтому каждая модель проверяется настоящим чат-запросом
       (max_tokens=1): 200 — чат, 4xx «does not support chat/generate» — не чат.
       Сетевые сбои модель не исключают (chat=True).
+
+    progress(done, total, label) — необязательный колбэк живого прогресса.
 
     Каждой записи добавляется флаг 'chat'."""
     out = []
@@ -77,6 +79,11 @@ def classify_chat_models(backend, url, api_key, entries, verify=True):
     paths.append(f"{base}/v1/chat/completions")
     paths.append(f"{base}/chat/completions")
     # Найти рабочий путь на первой модели (404 = путь неверный).
+    if progress is not None:
+        try:
+            progress(0, len(need), 'ищу рабочий путь')
+        except Exception:
+            pass
     path = None
     first_st = None
     for p in dict.fromkeys(paths):
@@ -95,10 +102,17 @@ def classify_chat_models(backend, url, api_key, entries, verify=True):
         return i, (first_st if i == 0
                    else _chat_probe_status(path, api_key, e['id'], verify, timeout=10))
 
+    done = 0
     with ThreadPoolExecutor(max_workers=min(8, len(need))) as pool:
         for i, st in pool.map(_probe, list(enumerate(need))):
             e = need[i]
             e['chat'] = (st == 200) if st in (200, 400, 422) else True
+            done += 1
+            if progress is not None:
+                try:
+                    progress(done, len(need), e['id'])
+                except Exception:
+                    pass
     return out
 
 

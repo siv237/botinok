@@ -3,6 +3,7 @@ import requests
 import os
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 
 from core.openai_compat import (probe_reasoning, load_reasoning_cache,
                                 save_reasoning_cache, reasoning_cache_key,
@@ -307,9 +308,10 @@ class ConfigWizard:
         (200 + список data) возвращает (models, api_base, headers), иначе None.
         Исключения (сеть, TLS) не глотает — их обрабатывает вызывающий."""
         headers = {'Authorization': f'Bearer {api_key}'} if api_key else {}
-        # 30 c: нестабильные/медленные провайдеры успевают отдать список моделей,
-        # а не падают в таймаут на ровном месте.
-        response = requests.get(path, timeout=30, verify=verify, headers=headers)
+        # 30 c на ответ: нестабильные/медленные провайдеры успевают отдать
+        # список моделей. На установление соединения — 6 c: мёртвый хост
+        # отсекается быстро, а не виси полминуты на каждый путь.
+        response = requests.get(path, timeout=(6, 30), verify=verify, headers=headers)
         if response.status_code != 200:
             return None
         data = response.json()
@@ -324,12 +326,12 @@ class ConfigWizard:
                 models.append({'id': mid, 'context': self._model_context(m)})
         return models, api_base, headers
 
-    def _classify(self, models, api_base, api_key, verify, headers):
+    def _classify(self, models, api_base, api_key, verify, headers, progress=None):
         """Отсеивает не-чат модели настоящим чат-запросом и подставляет
         серверный контекст, если провайдер его не отдал."""
         models = [e for e in
                   classify_chat_models(BACKEND_OPENAI, api_base, api_key,
-                                       models, verify=verify)
+                                       models, verify=verify, progress=progress)
                   if e.get('chat', True)]
         if models:
             server_ctx = self._server_context(api_base, headers, verify=verify)
@@ -352,26 +354,46 @@ class ConfigWizard:
             return "нет соединения"
         return "ошибка сети"
 
-    def _probe_paths(self, paths, api_key, verify):
-        """Перебирает адреса списка моделей. Возвращает
-        (models, api_base, cert_error, net_error)."""
+    def _probe_paths(self, paths, api_key, verify, progress=None):
+        """Опрашивает адреса списка моделей ПАРАЛЛЕЛЬНО (последовательный
+        перебор с таймаутами — это минуты «зависания» мастера). Возвращает
+        (models, api_base, cert_error, net_error); при успехе нескольких
+        адресов приоритет — за порядком paths (канонический важнее
+        угаданного)."""
+        paths = list(dict.fromkeys(paths))
         cert_error = None
         net_error = None
+        results = {}
+        total = len(paths)
+        with ThreadPoolExecutor(max_workers=min(4, max(1, total))) as pool:
+            futures = {pool.submit(self._get_models_json, p, api_key, verify): p
+                       for p in paths}
+            done = 0
+            for fut in as_completed(futures):
+                p = futures[fut]
+                done += 1
+                try:
+                    results[p] = fut.result()
+                except Exception as e:
+                    results[p] = None
+                    cert_error = cert_error or self._cert_error(e)
+                    net_error = net_error or self._net_error(e)
+                if progress is not None:
+                    try:
+                        progress(done, total, p)
+                    except Exception:
+                        pass
         for path in paths:
-            try:
-                got = self._get_models_json(path, api_key, verify)
-            except Exception as e:
-                cert_error = cert_error or self._cert_error(e)
-                net_error = net_error or self._net_error(e)
-                continue
+            got = results.get(path)
             if got is None:
                 continue
             models, api_base, headers = got
-            return (self._classify(models, api_base, api_key, verify, headers),
+            return (self._classify(models, api_base, api_key, verify, headers,
+                                   progress=progress),
                     api_base, None, None)
         return None, None, cert_error, net_error
 
-    def check_openai(self, url, api_key="", verify=True):
+    def check_openai(self, url, api_key="", verify=True, progress=None):
         """Проверка КАНОНИЧЕСКОГО адреса, введённого пользователем.
 
         Проверяются наиболее вероятные точки входа для адреса как он введён:
@@ -389,23 +411,40 @@ class ConfigWizard:
         """
         url, _ = self._normalize_url(url)
         models, api_base, cert_error, net_error = self._probe_paths(
-            self._canonical_model_urls(url), api_key, verify)
+            self._canonical_model_urls(url), api_key, verify, progress=progress)
         if models is not None:
             return True, models, None, api_base, None
         return False, [], cert_error, None, net_error
 
-    def discover_model_endpoints(self, url, api_key="", verify=True):
+    def discover_model_endpoints(self, url, api_key="", verify=True, progress=None):
         """Автопоиск: перебирает типовые точки входа (в т.ч. провайдерские
-        префиксы /inference/v1, /api/v1 …) и возвращает ВСЕ рабочие:
-        list[(api_base, models)]. Нужен, когда канонический адрес не ответил —
-        визард покажет найденное пользователю."""
+        префиксы /inference/v1, /api/v1 …) ПАРАЛЛЕЛЬНО и возвращает ВСЕ
+        рабочие: list[(api_base, models)] в порядке кандидатов. Нужен, когда
+        канонический адрес не ответил — визард покажет найденное
+        пользователю."""
         url, _ = self._normalize_url(url)
+        candidates = list(dict.fromkeys(self._candidate_model_urls(url)))
+        total = len(candidates)
+        results = {}
+        with ThreadPoolExecutor(max_workers=min(6, max(1, total))) as pool:
+            futures = {pool.submit(self._get_models_json, p, api_key, verify): p
+                       for p in candidates}
+            done = 0
+            for fut in as_completed(futures):
+                p = futures[fut]
+                done += 1
+                try:
+                    results[p] = fut.result()
+                except Exception:
+                    results[p] = None
+                if progress is not None:
+                    try:
+                        progress(done, total, p)
+                    except Exception:
+                        pass
         found, seen = [], set()
-        for path in self._candidate_model_urls(url):
-            try:
-                got = self._get_models_json(path, api_key, verify)
-            except Exception:
-                continue
+        for path in candidates:
+            got = results.get(path)
             if got is None:
                 continue
             models, api_base, _ = got
@@ -491,7 +530,9 @@ class ConfigWizard:
         verify = base_verify
         models = []
         while True:
-            success, models, cert_error = self.check_ollama(url, verify=verify)
+            success, models, cert_error = _run_with_spinner(
+                lambda progress: self.check_ollama(url, verify=verify),
+                'Проверяю Ollama API')
             if success:
                 out(f"✓ Подключение к Ollama установлено: {url}")
                 if self._is_https(url):
@@ -551,8 +592,9 @@ class ConfigWizard:
                 refresh_val)
             if start != refresh_val:
                 return None
-            out(f"  Скачиваю список из {src}…")
-            providers = provider_registry.refresh(self.sm) or []
+            providers = _run_with_spinner(
+                lambda progress: provider_registry.refresh(self.sm) or [],
+                f'Скачиваю список провайдеров из {src}')
             if not providers:
                 out("  Не удалось скачать — введите адрес вручную.")
                 return None
@@ -574,8 +616,9 @@ class ConfigWizard:
             if picked is None:
                 return None
             if picked == refresh_val:
-                out(f"  Обновляю список из {src}…")
-                fresh = provider_registry.refresh(self.sm)
+                fresh = _run_with_spinner(
+                    lambda progress: provider_registry.refresh(self.sm),
+                    f'Обновляю список провайдеров из {src}')
                 if fresh:
                     providers = fresh
                     out(f"  Готово: {len(providers)} провайдеров.")
@@ -681,8 +724,10 @@ class ConfigWizard:
             return 'use' if ans else 'retry'
 
         while True:
-            success, models, cert_error, api_base, net_error = self.check_openai(
-                url, api_key, verify=verify)
+            success, models, cert_error, api_base, net_error = _run_with_spinner(
+                lambda progress: self.check_openai(url, api_key, verify=verify,
+                                                   progress=progress),
+                'Проверяю адрес API')
             if success:
                 if api_base and api_base.rstrip('/') != url.rstrip('/'):
                     out(f"  Точка входа уточнена: {api_base}")
@@ -714,7 +759,10 @@ class ConfigWizard:
                 out(f"✗ По адресу {url} список моделей не найден.")
                 out("  Авто-корректор: подбираю точку входа по типовым "
                     "паттернам (/v1/models, /models, /inference/v1/models …)")
-                found = self.discover_model_endpoints(url, api_key, verify=verify)
+                found = _run_with_spinner(
+                    lambda progress: self.discover_model_endpoints(
+                        url, api_key, verify=verify, progress=progress),
+                    'Ищу точку входа по типовым путям')
                 chosen = None
                 if len(found) == 1:
                     chosen = found[0]
@@ -729,8 +777,10 @@ class ConfigWizard:
                 if chosen:
                     url = chosen[0]
                     headers = {'Authorization': f'Bearer {api_key}'} if api_key else {}
-                    models = _with_hint(
-                        self._classify(chosen[1], url, api_key, verify, headers))
+                    models = _with_hint(_run_with_spinner(
+                        lambda progress: self._classify(chosen[1], url, api_key,
+                                                        verify, headers, progress=progress),
+                        'Проверяю модели чат-запросом'))
                     decision = _accept(models)
                     if decision is None:
                         return None
