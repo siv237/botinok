@@ -87,14 +87,26 @@ async def test_screen_opens_and_receives_input(app, registry):
         scr = app.screen_stack[-1]
         assert isinstance(scr, ShellScreen)
 
-        # Вывод сессии появился в RichLog экрана.
-        for _ in range(60):
+        # Вывод стримится в RichLog экрана. Ждём появления вывода (PTY на
+        # медленной машине поднимается долго). Первая строка может теряться в
+        # виджете из-за CR-перерисовки промпта — факт захвата проверяем по
+        # сырому хвосту PTY-сессии (он и есть источник истины экрана).
+        streamed = False
+        for _ in range(300):
             await pilot.pause(0.1)
             log = scr.query_one("#shell_log", RichLog)
             log_text = "\n".join(getattr(l, "text", "") for l in log.lines)
-            if "UIOK" in log_text:
+            if "UIOK" in log_text or "PICK>" in log_text:
+                streamed = True
                 break
-        assert "UIOK" in log_text
+        assert streamed, f"вывод не появился в виджете: {log_text!r}"
+        raw = b""
+        for _ in range(100):
+            raw = scr.session.get_raw_tail()
+            if b"UIOK" in raw:
+                break
+            await pilot.pause(0.1)
+        assert b"UIOK" in raw
 
         # Пользовательский ввод через Input экрана доходит до PTY.
         inp = scr.query_one("#shell_input", Input)

@@ -1617,3 +1617,8 @@ test_context_compact, test_escape_stream — зелёные.
 - Живой симптом (визуальная сессия, resume): `HTTP 400 litellm: the image's data: URL could not be read` — восстановленные images ехали как `data:application/octet-stream;base64`: артефакты пишутся `media_image_*.bin`, `_load_media_ref` определял MIME по расширению, а настоящий `image/png` жил только в памяти до рестарта и терялся при круге снапшот→rehydrate.
 - `_load_media_ref` теперь нюхает магические байта (`_sniff_mime`: PNG/JPEG/WEBP/GIF/Ogg/WAV/MP3/WebM), расширение — фолбэк. Чинит и уже лежащие .bin.
 - Тест в tests/test_resume_modes.py. Прогон: 164 passed / 1 pre-existing flake (shell-ui гонка). Venv синхронизирован с requirements (socksio/PySocks доустановлены — 6 socks-тестов снова зелёные).
+
+## [2026-12-20] fix | image_url: не оборачивать готовый data URL вторично (400 Incorrect padding)
+- Продолжение вчерашнего 400 после resume: MIME починен, но сериализатор openai_compat ждал ГОЛЫЙ base64 (боевые messages хранят raw b64), а rehydrate снапшота отдаёт полный data URL → получалось `data:image/jpeg;base64,data:image/png;base64,...` → base64-парсер сервера: «Incorrect padding».
+- `_image_data_url` (openai_compat): data URL как есть; голый base64 — обернуть; dict media_ref — регидратировать. Тест в test_cached_tokens_passthrough.py.
+- Тесты без непроходимых: test_socks5_proxy — скип без socksio (среда не валает прогон); test_shell_ui_integration — ожидание вывода до 30 с + факт захвата по сырому хвосту PTY (первая строка теряется в виджете из-за CR-перерисовки промпта). venv синхронизирован с requirements. Прогон: **166 passed / 0 failed**.

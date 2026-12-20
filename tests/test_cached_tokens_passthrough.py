@@ -100,3 +100,12 @@ def main() -> int:
 
 if __name__ == "__main__":
     sys.exit(main())
+
+
+def test_image_data_url_not_double_wrapped():
+    """Готовый data URL (после rehydrate снапшота) не должен оборачиваться
+    вторично — двойная обёртка даёт 400 Incorrect padding на сервере."""
+    from core.openai_compat import _image_data_url
+    full = "data:image/png;base64,iVBORw0KGgo="
+    assert _image_data_url(full, "image/jpeg") == full
+    assert _image_data_url("iVBORw0KGgo=", "image/png") == "data:image/png;base64,iVBORw0KGgo="

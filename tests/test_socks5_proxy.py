@@ -15,10 +15,18 @@ import os
 import socket
 import struct
 import sys
+import importlib.util
 import threading
+
+import pytest
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
+
+# SOCKS-транспорт httpx — опциональная зависимость (requirements: socksio).
+# Нет в окружении — скип, а не падение: среда не должна валать прогон.
+_HAS_SOCKS = importlib.util.find_spec("socksio") is not None
+needs_socks = pytest.mark.skipif(not _HAS_SOCKS, reason="socksio не установлен")
 
 
 # --------------------------------------------------------------------------
@@ -144,6 +152,7 @@ def test_normalize_socks_schemes():
     assert normalize_proxy("socks4 10.0.0.1:9050") == "socks4a://10.0.0.1:9050"
 
 
+@needs_socks
 def test_httpx_through_socks5():
     import httpx
     _, sp = _serve_sockss()
@@ -157,6 +166,7 @@ def test_httpx_through_socks5():
         httpd.shutdown()
 
 
+@needs_socks
 def test_dns_resolves_at_proxy_with_socks5h():
     """socks5h: домен уходит в прокси (ATYP=3) — локальной ДНС-утечки нет.
     Явный socks5 (без h) — наоборот, резолвится локально (ATYP=1)."""
@@ -180,6 +190,7 @@ def test_dns_resolves_at_proxy_with_socks5h():
         httpd.shutdown()
 
 
+@needs_socks
 def test_net_config_test_through_socks5(tmp_path):
     from core import net_config
     _, sp = _serve_sockss()
@@ -203,6 +214,7 @@ def test_aria2c_args_empty_for_socks():
         ["--all-proxy=http://127.0.0.1:8080"]
 
 
+@needs_socks
 def test_download_via_socks5_uses_httpx(tmp_path, monkeypatch):
     """С socks5-прокси загрузка идёт httpx-движком, aria2c не дёргается."""
     if not os.environ.get("PATH"):

@@ -486,9 +486,7 @@ def to_openai_messages(messages):
             for img in images:
                 parts.append({
                     'type': 'image_url',
-                    'image_url': {
-                        'url': f"data:{m.get('mime_type', 'image/jpeg')};base64,{img}"
-                    },
+                    'image_url': {'url': _image_data_url(img, m.get('mime_type', 'image/jpeg'))},
                 })
             msg['content'] = parts
         else:
@@ -712,6 +710,19 @@ def _drop_bad_reasoning(sm):
             sm.save_config()
     except Exception:
         pass
+
+
+def _image_data_url(img, mime: str) -> str:
+    """Единый вид image_url.url: data-URL как есть, голый base64 — обернуть,
+    dict-media_ref — регидратировать. Двойная обёртка data:...;base64,data:...
+    ломает base64-парсер сервера (400 Incorrect padding, регресс 2026-12-20:
+    rehydrate снапшота отдаёт data URL, а сериализатор ждал голый base64)."""
+    if isinstance(img, dict) and img.get("media_ref"):
+        from core.session_manager import SessionManager
+        img = SessionManager._load_media_ref(img)
+    if isinstance(img, str) and img.startswith("data:"):
+        return img
+    return f"data:{mime};base64,{img}"
 
 
 def block_hashes(pl):
