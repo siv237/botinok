@@ -1,6 +1,8 @@
 import re
 import requests
 import os
+import threading
+import time
 
 from core.openai_compat import (probe_reasoning, load_reasoning_cache,
                                 save_reasoning_cache, reasoning_cache_key,
@@ -9,7 +11,7 @@ from core.openai_compat import (probe_reasoning, load_reasoning_cache,
 from core.session_manager import SessionManager
 from core import server_history
 from core import provider_registry
-from core.cli_io import out
+from core.cli_io import out, term_width
 from core.textual_prompts import (textual_confirm, textual_prompt, textual_select,
                                   textual_select_grouped)
 
@@ -25,6 +27,39 @@ _MODEL_PREFIXES = ('/v1', '', '/inference/v1', '/inference',
 _LOCAL_HOST_RE = re.compile(r'^(localhost|127\.0\.0\.1|0\.0\.0\.0|::1)$')
 _PRIVATE_HOST_RE = re.compile(r'^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|169\.254\.)')
 _SCHEME_RE = re.compile(r'^[a-zA-Z][a-zA-Z0-9+.\-]*://')
+
+_SPINNER_FRAMES = '⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏'
+
+
+def _run_with_spinner(work, title):
+    """work(progress) выполняется в рабочем потоке, пока главный поток
+    анимирует строку прогресса (спиннер + счётчик от progress(done, total,
+    label)) и возвращает результат work(). Сеть не блокирует отрисовку —
+    визард не «висит молча»."""
+    box = {}
+    prog = {'done': 0, 'total': 0, 'label': ''}
+
+    def runner():
+        try:
+            box['res'] = work(lambda d, t, l: prog.update(done=d, total=t, label=l))
+        except Exception as exc:  # noqa: BLE001
+            box['err'] = exc
+
+    th = threading.Thread(target=runner, daemon=True)
+    th.start()
+    width = max(40, term_width() - 2)
+    i = 0
+    while th.is_alive():
+        p = dict(prog)
+        frac = f"{p['done']}/{p['total']}" if p['total'] else '…'
+        line = f"  {_SPINNER_FRAMES[i % len(_SPINNER_FRAMES)]} {title} [{frac}] {p['label']}"
+        print(line[:width].ljust(width), end='\r', flush=True)
+        time.sleep(0.12)
+        i += 1
+    print(' ' * width + '\r', end='', flush=True)
+    if 'err' in box:
+        raise box['err']
+    return box.get('res')
 
 
 class ConfigWizard:
@@ -411,8 +446,10 @@ class ConfigWizard:
             out("  Уровни взяты из кэша предыдущей проверки (без обращения к серверу).")
             info = cached
         else:
-            out("  Проверяю поддержку рассуждения у сервера — это займёт несколько секунд…")
-            info = probe_reasoning(backend, url, api_key, chosen_model, verify=verify)
+            info = _run_with_spinner(
+                lambda progress: probe_reasoning(backend, url, api_key, chosen_model,
+                                                 verify=verify, progress=progress),
+                'Проверяю поддержку рассуждения у сервера')
             if info is not None:
                 save_reasoning_cache(self.sm, reasoning_cache_key(backend, url, chosen_model), info)
 

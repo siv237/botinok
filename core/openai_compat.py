@@ -14,7 +14,7 @@ import hashlib
 import json
 import os
 import time
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 
 import requests
 
@@ -116,76 +116,88 @@ _REASONING_STOP = {'and', 'or', 'the', 'of', 'following', 'value', 'values',
 
 def parse_reasoning_error(text):
     """Разбирает сообщение API об ошибочном значении рассуждения: возвращает
-    (уровни, дефолт_или_None). Список НЕ захардкожен — берутся значения,
-    которые API сам перечислил, чтобы поддержать уровни, которых ещё не
-    существует. Значения в кавычках — исчерпывающий перечень; голые слова
-    разбираются только как элементы списка (запятые/and/or) и на первом
-    же мусоре перечисление обрывается — хвост JSON-ошибки в список не
-    попадает. true/false (Ollama) отображаются в on/none. Единственный
-    хардкод — auto (клиентский режим «не отправлять»)."""
+    (уровни, дефолт_или_None). Ни формулировки, ни уровни не захардкожены:
+    сообщение сканируется целиком и берётся САМАЯ ДЛИННАЯ цепочка токенов,
+    соединённых разделителями (запятая/точка с запятой/слэш/and/or), —
+    кавычные токены могут стоять и подряд. Поэтому перечни разобратся в
+    любой будущей формулировке («use …», «pick from …», «supported levels
+    …» — что угодно) и с любыми будущими именами уровней: что API сам
+    перечислил, то и попадает в список. Зондируемое значение '__probe__'
+    не проходит форму токена и эхом в список не попадает. Цепочка из одного
+    слова не заслуживает доверия (чаще это мусор сообщения, чем перечень).
+    true/false (Ollama) отображаются в on/none. Единственный хардкод —
+    auto (клиентский режим «не отправлять»)."""
     import re as _re
     # Экранированные кавычки JSON-обёртки (\"high\") иначе рвут пары кавычек.
     tl = (text or '').lower().replace('\\"', '"')
-    seg = None
-    # Разбираем только перечисление после маркера — иначе в список попадает
-    # само зондируемое значение, которое API эхом возвращает в начале сообщения.
-    for marker in ('one of:', 'supported types are', 'must be', 'should be',
-                   'valid values'):
-        i = tl.find(marker)
-        if i != -1:
-            seg = tl[i + len(marker):]
-            break
-    if seg is None:
-        return [], None
-    levels = []
-    default = None
     tok_re = _re.compile(r'^[a-z][a-z0-9_-]{1,15}$')
-    quoted = [m.group(1) or m.group(2)
-              for m in _re.finditer(r"'([^']+)'|\"([^\"]+)\"", seg)]
-    # Кавычки допустимы только как настоящий перечень: если ни один
-    # кавычный токен не похож на имя уровня (JSON-обёртка ошибки тоже
-    # полна кавычек), кавычному перечню не верим — разбираем без кавычек.
-    quoted_ok = []
-    for tok in quoted + _re.findall(r'\b(?:true|false)\b', seg):
-        tok = {'false': 'none', 'true': 'on'}.get(tok, tok)
-        if tok_re.match(tok) and tok not in _REASONING_STOP and tok not in quoted_ok:
-            quoted_ok.append(tok)
-    if quoted_ok:
-        levels = quoted_ok
-        m = _re.search(r"['\"]?([a-z][a-z0-9_-]{1,15})['\"]?\s*\(default\)", seg)
-        if m and m.group(1) in levels:
-            default = m.group(1)
-    else:
-        # Перечисление без кавычек: «xhigh (default), medium, and low..».
-        for part in _re.split(r',|\band\b|\bor\b', seg):
-            part = part.strip().strip('.').strip()
-            if not part:
-                continue  # пустые куски от «, and» — не конец списка
-            m = _re.match(r'^([a-z][a-z0-9_-]{1,15})(\s*\(default\))?$', part)
-            if not m:
-                # Последний элемент списка часто склеен с хвостом ошибки
-                # точками: «low.. received model group=…» — берём токен и
-                # останавливаемся: после точек перечисления нет.
-                m = _re.match(r'^([a-z][a-z0-9_-]{1,15})(\s*\(default\))?\.', part)
-                if not m:
-                    break
-                tok = m.group(1)
-                if tok not in levels and tok not in _REASONING_STOP:
-                    levels.append(tok)
-                if '(default)' in part:
-                    default = tok
-                break
-            tok = m.group(1)
-            if tok in _REASONING_STOP:
-                continue
-            if tok not in levels:
-                levels.append(tok)
-            if '(default)' in part:
-                default = tok
+    # Кавычный токен принимается только если его содержимое само похоже на
+    # имя уровня: иначе JSON-обёртка ошибки («{"message": "…"}») схлопнулась
+    # бы в один гигантский токен и проглотила перечень внутри сообщения.
+    pat = _re.compile(
+        r"'(?P<q1>[a-z][a-z0-9_-]{1,15})'|\"(?P<q2>[a-z][a-z0-9_-]{1,15})\""
+        r"|(?P<sep>[,;/|]|\band\b|\bor\b)"
+        r"|(?P<bare>[a-z][a-z0-9_-]{1,15})"
+        r"|(?P<ws>\s+)"
+    )
+    runs = []  # (уровни, default) всех достоверных перечней сообщения
+    cur, cur_def, last_quoted, sep_seen = [], None, False, True
+
+    def flush():
+        nonlocal cur, cur_def
+        if len(cur) >= 2:
+            runs.append((cur, cur_def))
+        cur, cur_def = [], None
+
+    pos, n = 0, len(tl)
+    while pos < n:
+        m = pat.match(tl, pos)
+        if m is None:
+            # Любой посторонний символ (буква «я», цифра, точка, скобка) —
+            # конец цепочки: хвост JSON-ошибки в перечень не попадает.
+            flush()
+            last_quoted, sep_seen = False, True
+            pos += 1
+            continue
+        pos = m.end()
+        if m.lastgroup == 'ws':
+            continue
+        if m.lastgroup == 'sep':
+            sep_seen = True
+            continue
+        word = m.group('q1') if m.group('q1') is not None else m.group('q2')
+        quoted = word is not None
+        if word is None:
+            word = m.group('bare')
+        word = {'false': 'none', 'true': 'on'}.get(word, word)
+        if not tok_re.match(word) or word in _REASONING_STOP:
+            flush()
+            last_quoted, sep_seen = False, True
+            continue
+        is_def = False
+        dm = _re.match(r'\s*\(default\)', tl[pos:])
+        if dm:
+            is_def = True
+            pos += dm.end()
+        if cur and (sep_seen or (quoted and last_quoted)):
+            if word not in cur:
+                cur.append(word)
+        else:
+            flush()
+            cur.append(word)
+        if is_def:
+            cur_def = word
+        last_quoted, sep_seen = quoted, False
+    flush()
+    if not runs:
+        return [], None
+    levels, default = max(runs, key=lambda r: len(r[0]))
+    if default not in levels:
+        default = None
     return levels, default
 
 
-def probe_reasoning(backend, url, api_key, model, verify=True):
+def probe_reasoning(backend, url, api_key, model, verify=True, progress=None):
     """Определяет реально поддерживаемые данной моделью уровни рассуждения.
 
     Двухступенчатый зонд, потому что «поддержка» бывает на двух слоях:
@@ -193,10 +205,14 @@ def probe_reasoning(backend, url, api_key, model, verify=True):
     'minimal'), а группа моделей отклонять его на исполнении. Шаг 1 —
     заведомо неверное значение: ответ 400 даёт синтаксический перечень
     кандидатов. Шаг 2 — каждое кандидатное значение отправляется НА САМОМ
-    СЕБЕ (max_tokens=1, генерация ничтожна): 200 — уровень действительно
+    СЕБЕ (max_tokens=1, генерация ничтожна) ПАРАЛЛЕЛЬНО (иначе визард
+    висит по секунде на каждый уровень): 200 — уровень действительно
     работает, 400 — нет, а текст 400 даёт авторитетный список уровня
-    моделей и пометку (default). Итог — объединение подтверждённых 200 и
-    названных 400; порядок — как в перечне API.
+    моделей и пометку (default). Итог — объединение подтверждённых 200;
+    порядок — как в перечне API.
+
+    progress(done, total, label) — необязательный колбэк для живого
+    отображения проверки (вызывается из рабочего потока).
 
     Возвращает {'levels': [...], 'default': str|None}; levels пуст, если
     API принимает любое значение молча; None, если данных получить не
@@ -204,6 +220,13 @@ def probe_reasoning(backend, url, api_key, model, verify=True):
     headers = {'Content-Type': 'application/json'}
     if api_key:
         headers['Authorization'] = f'Bearer {api_key}'
+
+    def _notify(done, total, label):
+        if progress is not None:
+            try:
+                progress(done, total, label)
+            except Exception:
+                pass
 
     def _ask(path, value, stream_off=False):
         pl = {'model': model,
@@ -222,6 +245,7 @@ def probe_reasoning(backend, url, api_key, model, verify=True):
         paths.append(f"{base}/v1/chat/completions")
         paths.append(f"{base}/chat/completions")
         for path in dict.fromkeys(paths):
+            _notify(0, 1, 'ищу перечень уровней')
             try:
                 r = _ask(path, '__probe__')
             except Exception:
@@ -237,23 +261,33 @@ def probe_reasoning(backend, url, api_key, model, verify=True):
             # Шаг 2: проверяем каждый кандидат на самой модели. В список
             # поддержки попадают ТОЛЬКО значения, подтверждённые ответом
             # 200; текст 400 используется лишь для пометки дефолта.
-            supported, model_default = [], default
-            for cand in candidates:
-                try:
-                    r2 = _ask(path, cand)
-                except Exception:
-                    continue
-                if r2.status_code == 200:
-                    supported.append(cand)
-                elif r2.status_code == 400:
-                    _, dflt = parse_reasoning_error(r2.text)
-                    if dflt:
-                        model_default = dflt
+            total = 1 + len(candidates)
+            _notify(1, total, candidates[0])
+            ok, model_default, done = set(), default, 1
+            with ThreadPoolExecutor(max_workers=min(4, len(candidates))) as pool:
+                futures = {pool.submit(_ask, path, cand): cand for cand in candidates}
+                for fut in as_completed(futures):
+                    cand = futures[fut]
+                    done += 1
+                    try:
+                        r2 = fut.result()
+                    except Exception:
+                        _notify(done, total, cand)
+                        continue
+                    if r2.status_code == 200:
+                        ok.add(cand)
+                    elif r2.status_code == 400:
+                        _, dflt = parse_reasoning_error(r2.text)
+                        if dflt:
+                            model_default = dflt
+                    _notify(done, total, cand)
+            supported = [c for c in candidates if c in ok]
             if model_default not in supported:
                 model_default = None
             return {'levels': supported, 'default': model_default}
         return None
     try:
+        _notify(0, 1, 'опрашиваю ollama')
         r = requests.post(f"{(url or '').rstrip('/')}/api/chat", headers=headers,
                           verify=verify, timeout=15, json={
                               'model': model,
@@ -262,6 +296,7 @@ def probe_reasoning(backend, url, api_key, model, verify=True):
                               'options': {'num_predict': 1},
                               'think': '__probe__',
                           })
+        _notify(1, 1, 'готово')
         if r.status_code == 400:
             levels, default = parse_reasoning_error(r.text)
             return {'levels': levels, 'default': default}
@@ -337,14 +372,15 @@ def save_reasoning_cache(sm, key, info):
     })
 
 
-def probe_reasoning_cached(sm, backend, url, api_key, model, verify=True, force=False):
+def probe_reasoning_cached(sm, backend, url, api_key, model, verify=True, force=False,
+                           progress=None):
     """probe_reasoning с дисковым кэшем: быстрый путь для визарда и меню."""
     key = reasoning_cache_key(backend, url, model)
     if not force:
         cached = load_reasoning_cache(sm, key)
         if cached is not None:
             return cached
-    info = probe_reasoning(backend, url, api_key, model, verify=verify)
+    info = probe_reasoning(backend, url, api_key, model, verify=verify, progress=progress)
     if info is not None:
         save_reasoning_cache(sm, key, info)
     return info
