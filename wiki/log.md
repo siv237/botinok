@@ -1612,3 +1612,8 @@ test_context_compact, test_escape_stream — зелёные.
 - `merged_messages` теперь режет голову до позиции `wire_state` (`_apply_wire_start`; система остаётся целиком — голова промпта). Нет wire_state (старая сессия) — вся история, arbitrator обрежет сам и метку напишет.
 - Панель на Ready (`_update_stats` после снапшота хода) меряет провод (`_prepare_messages_for_ollama(record=False)`), а не append-only архив: «179.5%» было пугалкой.
 - Тест: `test_merged_messages_resumes_from_wire_position`. Прогон: 159 passed; отказы pre-existing (4× socksio, shell-ui flake).
+
+## [2026-12-20] fix | Rehydrate медиа: MIME по магическим байтам (400 от litellm после resume)
+- Живой симптом (визуальная сессия, resume): `HTTP 400 litellm: the image's data: URL could not be read` — восстановленные images ехали как `data:application/octet-stream;base64`: артефакты пишутся `media_image_*.bin`, `_load_media_ref` определял MIME по расширению, а настоящий `image/png` жил только в памяти до рестарта и терялся при круге снапшот→rehydrate.
+- `_load_media_ref` теперь нюхает магические байта (`_sniff_mime`: PNG/JPEG/WEBP/GIF/Ogg/WAV/MP3/WebM), расширение — фолбэк. Чинит и уже лежащие .bin.
+- Тест в tests/test_resume_modes.py. Прогон: 164 passed / 1 pre-existing flake (shell-ui гонка). Venv синхронизирован с requirements (socksio/PySocks доустановлены — 6 socks-тестов снова зелёные).

@@ -175,3 +175,27 @@ def test_merged_messages_resumes_from_wire_position(tmp_path):
 
 if __name__ == "__main__":
     raise SystemExit("run: python -m pytest tests/test_resume_modes.py -q")
+
+
+def test_media_ref_rehydrates_with_sniffed_mime(tmp_path):
+    """Медиа из .bin-артефакта обязано возвращаться с настоящим MIME (по
+    магическим байтам): octet-stream в image_url сервер карает 400."""
+    os.environ["BOTINOK_SESSIONS_DIR"] = str(tmp_path)
+    from core.session_manager import SessionManager
+    sm = SessionManager()
+    session = sm.create_session("media")
+    png = (b"\x89PNG\r\n\x1a\n" + b"\x00" * 100)
+    path = os.path.join(session, "artifacts", "media_image_deadbeef.bin")
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "wb") as f:
+        f.write(png)
+    url = SessionManager._load_media_ref({"media_ref": path})
+    assert url.startswith("data:image/png;base64,")
+    import base64
+    assert base64.b64decode(url.split(",", 1)[1]) == png
+    # аудио тоже понюхаем
+    wav = b"RIFF$\x00\x00\x00WAVEfmt " + b"\x00" * 50
+    p2 = os.path.join(session, "artifacts", "media_audio_cafe.bin")
+    with open(p2, "wb") as f:
+        f.write(wav)
+    assert SessionManager._load_media_ref({"media_ref": p2}).startswith("data:audio/wav;base64,")

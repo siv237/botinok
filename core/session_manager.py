@@ -1027,13 +1027,39 @@ class SessionManager:
         try:
             with open(path, "rb") as f:
                 blob = f.read()
-            ext = os.path.splitext(path)[1].lstrip(".").lower()
-            mime = {"png": "image/png", "jpg": "image/jpeg", "jpeg": "image/jpeg",
-                    "webp": "image/webp", "gif": "image/gif", "wav": "audio/wav",
-                    "mp3": "audio/mpeg", "ogg": "audio/ogg", "webm": "audio/webm"}.get(ext, "application/octet-stream")
+            # MIME по магическим байтам: артефакты исторически пишутся как
+            # .bin, расширение ничего не говорит, а octet-stream в image_url
+            # сервер (litellm) отвергает 400 — MIME терялся при круге
+            # снапшот→rehydrate (регресс 2026-12-20, визуальная сессия).
+            mime = SessionManager._sniff_mime(blob)
+            if mime == "application/octet-stream":
+                ext = os.path.splitext(path)[1].lstrip(".").lower()
+                mime = {"png": "image/png", "jpg": "image/jpeg", "jpeg": "image/jpeg",
+                        "webp": "image/webp", "gif": "image/gif", "wav": "audio/wav",
+                        "mp3": "audio/mpeg", "ogg": "audio/ogg", "webm": "audio/webm"}.get(ext, mime)
             return f"data:{mime};base64," + base64.b64encode(blob).decode("ascii")
         except Exception:
             return ref
+
+    @staticmethod
+    def _sniff_mime(blob: bytes) -> str:
+        if blob[:8] == b"\x89PNG\r\n\x1a\n":
+            return "image/png"
+        if blob[:3] == b"\xff\xd8\xff":
+            return "image/jpeg"
+        if blob[:4] == b"RIFF" and blob[8:12] == b"WEBP":
+            return "image/webp"
+        if blob[:6] in (b"GIF87a", b"GIF89a"):
+            return "image/gif"
+        if blob[:4] == b"OggS":
+            return "audio/ogg"
+        if blob[:4] == b"RIFF" and blob[8:12] == b"WAVE":
+            return "audio/wav"
+        if blob[:3] == b"ID3" or blob[:2] == b"\xff\xfb" or blob[:2] == b"\xff\xf3":
+            return "audio/mpeg"
+        if blob[:4] == b"\x1a\x45\xdf\xa3":
+            return "audio/webm"
+        return "application/octet-stream"
 
     def save_messages_snapshot(self, session_path: str, messages: list, model: str = "", num_ctx=None) -> str:
         """Пишет канонический снапшот входного массива сообщений (messages.json).
