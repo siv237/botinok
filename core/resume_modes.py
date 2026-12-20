@@ -15,12 +15,15 @@ from core import wire_ledger
 
 
 def merged_messages(sm, session_path):
-    """Сообщения для восстановления: снапшот + хвост прерванного хода.
+    """Сообщения для восстановления: контекст НА МОМЕНТ ПРЕРЫВАНИЯ.
 
-    messages.json пишется в конце хода; context.json дописывается в реальном
-    времени и при прерывании уходит вперёд. Хвост (записи новее saved_at)
-    реконструируется из context.json и доклеивается к снапшоту.
-    Возвращает (messages, note).
+    Это не вся история: head, отрезанный триммом, уже не жил в проводе —
+    позиция первого сохранённого сообщения берётся из wire_state (метка
+    последнего боевого провода), всё до неё не пересылается. messages.json
+    пишется в конце хода; context.json дописывается в реальном времени и при
+    прерывании уходит вперёд — хвост (записи новее saved_at) реконструируется
+    из context.json и доклеивается. Нет wire_state (старая сессия) — вся
+    история, arbitrator обрежет сам. Возвращает (messages, note).
     """
     rest = sm.restore_session(session_path)
     if rest.get("source") == "messages.json" and rest.get("exact"):
@@ -38,10 +41,38 @@ def merged_messages(sm, session_path):
                     tail = []
                 if tail:
                     messages += tail
-                    return messages, (f"хвост прерванного хода доклеен "
-                                      f"из context.json ({len(tail)} реплик)")
-        return messages, ""
-    return list(sm.load_context_messages(session_path) or []), ""
+                    return _apply_wire_start(session_path, messages), (
+                        f"хвост прерванного хода доклеен из context.json "
+                        f"({len(tail)} реплик)")
+        return _apply_wire_start(session_path, messages), ""
+    return _apply_wire_start(session_path,
+                             list(sm.load_context_messages(session_path) or [])), ""
+
+
+def _apply_wire_start(session_path, messages):
+    """Отбрасывает не-system реплики до начала последнего боевого провода.
+
+    То, что тримм уже вырезал из провода, нечего пересылать «всем скопом»:
+    это раздувает первый запрос за пределы окна и провоцирует повторное
+    сжатие вместо продолжения. Система остаётся целиком (голова промпта).
+    """
+    try:
+        from core.textual_integration import _load_wire_start
+        other = [m for m in messages if m.get("role") != "system"]
+        start = _load_wire_start(session_path, other)
+    except Exception:
+        return messages
+    if start <= 0:
+        return messages
+    out, seen = [], 0
+    for m in messages:
+        if m.get("role") == "system":
+            out.append(m)
+            continue
+        if seen >= start:
+            out.append(m)
+        seen += 1
+    return out
 
 
 def candidate_payload(sm, session_path, messages, model, num_ctx, tools=None):

@@ -3135,7 +3135,12 @@ def ask_ollama_textual(
         # 2026-12-20: поток хода умирал до log_step, messages.json не писался).
         sm.save_messages_snapshot(session_path, messages, model=model, num_ctx=num_ctx)
         try:
-            session_ctx_est = _estimate_messages_tokens(messages)
+            # Панель меряет ПРОВОД (что реально уйдёт движку), а не архив:
+            # append-only история после триммов вечно больше окна, и «179.5%»
+            # на Ready — пугалка, не занятость контекста.
+            session_ctx_est = _estimate_messages_tokens(
+                _prepare_messages_for_ollama(sm, session_path, messages,
+                                             num_ctx=num_ctx, record=False))
             _refresh_vram()
             _update_stats(session_ctx=session_ctx_est, status="Ready")
             _flush_thinking_buf()

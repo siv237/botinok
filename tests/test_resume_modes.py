@@ -148,5 +148,30 @@ def test_trimmed_session_candidate_matches_battle_wire(tmp_path):
     assert plan["reuse_tokens"] >= plan["tokens"] * 0.9
 
 
+def test_merged_messages_resumes_from_wire_position(tmp_path):
+    """Не «все блоки подряд»: head, отрезанный триммом, в восстановление
+    не входит — контекст берётся с позиции последнего боевого провода."""
+    os.environ["BOTINOK_SESSIONS_DIR"] = str(tmp_path)
+    from core.session_manager import SessionManager
+    from core.textual_integration import _prepare_messages_for_ollama
+    from core.resume_modes import merged_messages
+    sm = SessionManager()
+    session = sm.create_session("pos")
+    msgs = [{"role": "system", "content": "системник"}]
+    for i in range(20):
+        msgs.append({"role": "user", "content": f"ход {i} " + "а" * 4000})
+        msgs.append({"role": "assistant", "content": f"отв {i} " + "б" * 4000})
+    sm.save_messages_snapshot(session, msgs, model="m1", num_ctx=8000)
+    _prepare_messages_for_ollama(sm, session, msgs, num_ctx=8000)  # пишет wire_state
+    merged, _ = merged_messages(sm, session)
+    assert len(merged) < len(msgs), "вернулась вся история — head не отрезан"
+    assert merged[0]["role"] == "system", "голова обязана остаться"
+    non_sys = [m for m in merged if m.get("role") != "system"]
+    assert "ход 19" in str(non_sys[-2].get("content")) or \
+        "отв 19" in str(non_sys[-1].get("content")), "хвост истории потерян"
+    # первый не-system восстановленного — самый свежий провод, а не «ход 0»
+    assert "ход 0" not in str(non_sys[0].get("content"))
+
+
 if __name__ == "__main__":
     raise SystemExit("run: python -m pytest tests/test_resume_modes.py -q")
