@@ -18,6 +18,7 @@ import queue
 import threading
 import time
 import json
+import hashlib
 import re
 import uuid
 import requests
@@ -56,6 +57,10 @@ HARD_CTX_PCT = 0.90
 COMPACT_HINT_PCT = 0.05
 MIN_COMPACT_PCT = 0.02
 MAX_COMPACT_BLOCKS = 12
+# Ниже этой занятости компакция по запросу модели не исполняется: память
+# калечится, а места и так полно (модель жмёт от тревожности после
+# уведомлений ленты). Модель получает COMPACT_DECLINED с реальными цифрами.
+COMPACT_MIN_USED_PCT = 0.60
 # Дедуп identical-вызовов внутри одного хода (только детерминированные
 # читалки: повтор такого же вызова — ошибка фокуса, а не осмысленный рефреш).
 DEDUP_TOOLS = ("file_system", "journal")
@@ -671,10 +676,13 @@ def _arb_select_keep(other_msgs, segs, sys_used, budget):
             keep[x] = True
         used += seg_cost
         i -= 1
-    # ни один сегмент не влезает — держим хотя бы последние неделимые единицы
-    # самого свежего сегмента (инвариант пар tool_calls ↔ tool сохраняется)
-    if not any(keep) and segs:
-        for unit in reversed(_unit_indices(other_msgs, segs[-1])):
+    # Добираем остаток бюджета самыми свежими неделимыми единицами сегмента,
+    # об который споткнунулись (i): гигантский ход в сотни тысяч токенов не
+    # должен вылетать целиком, иначе провод замирает далеко ниже цели и окно
+    # движка простаивает (регресс 2026-12-20: провод 113k при бюджете 234k).
+    # Инвариант пар tool_calls ↔ tool сохраняется единицами (_unit_indices).
+    if i >= 0 and segs:
+        for unit in reversed(_unit_indices(other_msgs, segs[i])):
             unit_cost = sum(_estimate_message_tokens(other_msgs[x]) for x in unit)
             if any(keep) and used + unit_cost > budget:
                 break
@@ -696,13 +704,58 @@ def _arb_select_keep(other_msgs, segs, sys_used, budget):
     return keep
 
 
+def _msg_fingerprint(m: dict) -> str:
+    return hashlib.sha256(
+        f"{m.get('role','')}|{m.get('timestamp','')}|{str(m.get('content',''))[:200]}"
+        .encode("utf-8")).hexdigest()[:16]
+
+
+def _load_wire_start(session_path, other_msgs) -> int:
+    """Позиция в other_msgs первой сохранённой реплики прошлого провода.
+
+    История append-only, тримм режет с головы: прошлый провод — суффикс
+    истории, и кандидатом нового провода служит этот суффикс плюс прирост,
+    а НЕ вся история. Иначе арбитр вечно видит «история > бюджет» и
+    «сжимает» каждый запрос: регресс 2026-12-20 — 85 решений тримма подряд
+    при занятом контексте 43%, 85 переписанных артефактов одного и того же
+    выреза и штурм ленты «🧹 Память подожата» каждую минуту.
+    """
+    try:
+        with open(os.path.join(session_path, "wire_state.json"), encoding="utf-8") as f:
+            fp = json.load(f).get("fp")
+    except (OSError, ValueError, AttributeError):
+        return 0
+    if not fp:
+        return 0
+    for i, m in enumerate(other_msgs):
+        if _msg_fingerprint(m) == fp:
+            return i
+    return 0
+
+
+def _save_wire_state(session_path, msg) -> None:
+    try:
+        path = os.path.join(session_path, "wire_state.json")
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump({"fp": _msg_fingerprint(msg), "t": time.time()}, f)
+        os.replace(tmp, path)
+    except OSError:
+        pass
+
+
 def _prepare_messages_for_ollama(sm, session_path, messages, num_ctx,
                                  reserve_tokens=1200, record=True):
     """Сборка wire-сообщений (сегментный тримм + хвостовые блоки).
 
+    Тримм триггерится по ПРОВОДУ (прошлый провод + прирост), а не по всей
+    истории: история append-only и после первого пореза навсегда больше
+    бюджета — сравнивать с бюджетом её значит резать каждый запрос.
+    Событие тримма (артефакт, performance.log, статистика, wire_state) —
+    только когда набор вырезанного реально изменился.
+
     record=False — режим кандидата (план возобновления): никаких побочных
-    записей (артефакт тримма, performance.log, статистика сжатия), только
-    детерминированный пересчёт.
+    записей, детерминированный пересчёт от всей истории.
     """
     if num_ctx <= 0:
         return messages
@@ -713,9 +766,11 @@ def _prepare_messages_for_ollama(sm, session_path, messages, num_ctx,
     system_msgs = [m for m in messages if m.get("role") == "system"]
     other_msgs = [m for m in messages if m.get("role") != "system"]
     sys_used = sum(_estimate_message_tokens(m) for m in system_msgs)
-    segs = _segment_indices(other_msgs)
-    keep = _arb_select_keep(other_msgs, segs, sys_used, budget)
-    dropped_now = [m for idx, m in enumerate(other_msgs) if not keep[idx]]
+    start = _load_wire_start(session_path, other_msgs) if record else 0
+    elig = other_msgs[start:]
+    segs = _segment_indices(elig)
+    keep = _arb_select_keep(elig, segs, sys_used, budget)
+    trim_event = bool(elig) and not all(keep)
     # Арбитр контекста (гистерезис): раз резать пришлось — режем крупно.
     # Движок с префикс-кэшем при вырезке из начала перефиллит ВСЁ оставшееся,
     # поэтому мелкие частые порезы дороже одного большого. Целевой остаток —
@@ -727,16 +782,24 @@ def _prepare_messages_for_ollama(sm, session_path, messages, num_ctx,
     except Exception:
         pass
     low_water = min(0.95, max(0.3, low_water))
-    if dropped_now:
+    if trim_event:
         # keep2 ⊆ keep (тот же детерминированный отбор, меньший бюджет)
-        keep = _arb_select_keep(other_msgs, segs, sys_used,
+        keep = _arb_select_keep(elig, segs, sys_used,
                                 max(256, int(budget * low_water)))
+    dropped = [m for idx, m in enumerate(elig) if not keep[idx]]
+    artifact_path = ""
+    if trim_event and record:
+        _compression_stats["tokens"] += _estimate_messages_tokens(dropped)
+        _compression_stats["trims"] += 1
+        artifact_name = f"context_trim_{int(time.time())}.json"
         try:
-            if not record:
-                raise KeyError("dry-run кандидата: без журнала")
+            artifact_path = sm.save_artifact(session_path, artifact_name, json.dumps(list(reversed(dropped)), ensure_ascii=False, indent=2))
+        except Exception:
+            artifact_path = f"./artifacts/{artifact_name}"
+        try:
             rate = get_model_prefill_rate()
-            kept_tok = sys_used + sum(_estimate_message_tokens(other_msgs[i])
-                                      for i in range(len(other_msgs)) if keep[i])
+            kept_tok = sys_used + sum(_estimate_message_tokens(elig[i])
+                                      for i in range(len(elig)) if keep[i])
             entry = {
                 "type": "context_trim_decision",
                 "time": time.strftime("%Y-%m-%dT%H:%M:%S"),
@@ -750,8 +813,9 @@ def _prepare_messages_for_ollama(sm, session_path, messages, num_ctx,
                 f.write(json.dumps(entry, ensure_ascii=False) + "\n")
         except Exception:
             pass
-    kept = [m for idx, m in enumerate(other_msgs) if keep[idx]]
-    dropped = [m for idx, m in enumerate(other_msgs) if not keep[idx]]
+        first_kept = next((i for i, k in enumerate(keep) if k), None)
+        if first_kept is not None:
+            _save_wire_state(session_path, elig[first_kept])
     # Порядок сообщений сохраняется: system-реплики остаются на своих местах.
     # Hoist system в голову ломал prompt-cache сервера — любая новая памятка,
     # добавленная по ходу (журнал, notice, checkpoint), влезала в середину
@@ -763,25 +827,18 @@ def _prepare_messages_for_ollama(sm, session_path, messages, num_ctx,
         if _m.get("role") == "system":
             trimmed.append(_m)
             continue
-        if _oi < len(keep) and keep[_oi]:
+        _rel = _oi - start
+        if 0 <= _rel < len(keep) and keep[_rel]:
             trimmed.append(_m)
         _oi += 1
-    artifact_path = ""
-    if dropped and record:
-        _compression_stats["tokens"] += _estimate_messages_tokens(dropped)
-        _compression_stats["trims"] += 1
-        artifact_name = f"context_trim_{int(time.time())}.json"
-        try:
-            artifact_path = sm.save_artifact(session_path, artifact_name, json.dumps(list(reversed(dropped)), ensure_ascii=False, indent=2))
-        except Exception:
-            artifact_path = f"./artifacts/{artifact_name}"
+    kept = [m for idx, m in enumerate(elig) if keep[idx]]
     # Блок «забытого» имеет смысл только когда что-то реально вытеснено:
     # раньше он собирался на каждый запрос (при отсутствии timestamp в истории
     # «забытыми» считались все окна), и даже append-only хвостовой блок ронял
     # переиспользование кэша движка на всём своём размере каждый раунд
     # (регресс 2026-12-19). Теперь — только при ненулевом dropped.
     block = ""
-    if dropped:
+    if dropped or start > 0:
         first_kept_ts = ""
         for m in kept:
             ts = str(m.get("timestamp") or "")
@@ -1159,6 +1216,24 @@ def apply_pending_compacts(sm, session_path: str, messages: list, num_ctx: int) 
     note = str(req.get("note") or "")[:200]
     if not ids:
         return "", ""
+
+    # Свободный контекст — компакция не нужна: модель часто жмёт от
+    # тревожности, калеча память без всякой опасности переполнения.
+    # Возвращаем честные цифры вместо пореза.
+    used = sum(_estimate_message_tokens(m) for m in messages)
+    pct = int(used / num_ctx * 100) if num_ctx else 0
+    if num_ctx and used < COMPACT_MIN_USED_PCT * num_ctx:
+        s = (f"COMPACT_DECLINED: контекст заполнен ≈{pct}% ({used}/{num_ctx} ток.), "
+             f"опасности переполнения нет (компакция уместна выше "
+             f"{int(COMPACT_MIN_USED_PCT * 100)}%). Запрошенные блоки "
+             f"({req.get('blocks')}) оставлены целиком — продолжай работу, "
+             "память не калечь.")
+        decl_note = {"role": "user", "content": s}
+        if messages and str(messages[-1].get("content") or "").startswith("COMPACT_DECLINED"):
+            messages[-1] = decl_note
+        else:
+            messages.append(decl_note)
+        return s, s
 
     other_pos = [i for i, m in enumerate(messages)
                  if isinstance(m, dict) and m.get("role") != "system"]
@@ -1972,10 +2047,13 @@ def ask_ollama_textual(
             if _compact_summary:
                 if _compact_summary.startswith("COMPACT: ничего"):
                     _write_log(f"[dim]🗜 {_compact_summary}[/dim]")
+                elif _compact_summary.startswith("COMPACT_DECLINED"):
+                    _write_log("[dim]🗜 Компакцию не исполнил: контекст свободен.[/dim]")
                 else:
                     _write_log(f"[dim]🗜 Память: сжато по запросу агента — {_compact_brief}. "
                                "Старое в артефакте, подниму по запросу.[/dim]")
-                sm.update_context(session_path, "system", _compact_summary)
+                if not _compact_summary.startswith("COMPACT_DECLINED"):
+                    sm.update_context(session_path, "system", _compact_summary)
             write_context_map(session_path, messages, current_ctx)
             # Памятка о подключённых скиллах — живая, перезаписывается каждый раунд:
             # переживает overflow-reset (messages.clear()) и возвращается при resume.
