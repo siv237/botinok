@@ -4683,6 +4683,7 @@ class BotinokTextualApp(botinok_themes.ThemedAppMixin, App):
                       logo_path=os.path.join(os.path.dirname(__file__), "..",
                                              "assets", "logo.png"),
                       theme=self.theme,
+                      session_dir=self.session_path or "",
                       history_provider=self._mirror_history_provider())
         self.mirror = m
         asyncio.create_task(self._start_web_mirror(m))
